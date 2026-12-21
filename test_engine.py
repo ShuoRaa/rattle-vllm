@@ -4,6 +4,7 @@ import socket
 import subprocess
 import time
 import unittest
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -23,7 +24,9 @@ def post(prompt, n=16):
     req = Request("http://127.0.0.1:8036/v1/completions", data=data,
                   headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=15) as response:
-        return json.load(response)
+        result = json.load(response)
+        result["peak"] = int(response.headers["X-Rattle-Peak-Batch"])
+        return result
 
 
 class EngineTest(unittest.TestCase):
@@ -61,7 +64,8 @@ class EngineTest(unittest.TestCase):
     def test_bounds(self):
         self.assertEqual(cli("0", "513", "512 Once", "2 "+"x"*1025), ["error"]*4)
 
-    def test_http(self):
+    @contextmanager
+    def server(self):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1",8036)) == 0:
                 self.fail("Port 8036 is already in use")
@@ -74,6 +78,23 @@ class EngineTest(unittest.TestCase):
                     if probe.connect_ex(("127.0.0.1",8036)) == 0:
                         break
                 time.sleep(.02)
+            yield
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def test_continuous_batch(self):
+        with self.server(), ThreadPoolExecutor(1) as pool:
+            long = pool.submit(post, "x" * 510, 1)
+            time.sleep(.01)
+            for prompt in ["Once", "Lily"]:
+                short = post(prompt, 1)
+                self.assertEqual(short["peak"], 2)
+                self.assertFalse(long.done())
+            self.assertEqual(long.result()["peak"], 2)
+
+    def test_http(self):
+        with self.server():
             a = post("Once upon a time",10)
             self.assertEqual(a["choices"][0]["text"],", there was a little girl named Lily")
             b = post("Once upon a time",10)
@@ -88,9 +109,7 @@ class EngineTest(unittest.TestCase):
                 post("oversized",513)
             self.assertEqual(err.exception.code,400)
             self.assertEqual(post("",1)["choices"][0]["text"],"Once")
-        finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+
 
 
 if __name__ == "__main__":
