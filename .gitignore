@@ -9,3 +9,4 @@ __pycache__/
 /qwen4/qwen
 /qwen4/matrix
 /qwen4/tensors.idx
+/dist/

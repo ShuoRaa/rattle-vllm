@@ -65,3 +65,9 @@ The loopback server implements a narrow subset of the OpenAI completions format.
 The HTTP server is experimental and supports Stories260K only. Full vLLM compatibility remains out of scope for this build. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
 
 The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) are downloaded separately and checked against [pinned checksums](weights.sha256). The checkpoint format and expected greedy output follow [llama2.c](https://github.com/karpathy/llama2.c). No model weights are included. Project source is licensed under [Apache-2.0](LICENSE).
+
+## Linux deployment bundle
+
+Run `./deploy/package.sh --cuda` from a prepared Linux checkout to build an archive under `dist/`. Omit `--cuda` for a CPU-only package. The bundle excludes model weights and the experimental Qwen4 executable. On the target machine, verify the archive checksum, extract it and enter the extracted folder. Run `sha256sum -c SHA256SUMS`, then `./fetch.sh` or supply both weights and run `sha256sum -c weights.sha256`. Launch `./engine --serve` from this directory. Python is only required for the optional tests.
+
+The included Dockerfile packages the static CPU executable. From the extracted directory run `docker build -t rattle-stories .` then `docker run --rm --read-only --network host -v "$PWD:/model:ro" rattle-stories` on Linux. The service binds to host loopback. Give the container user read access to both model files. This local deployment has no authentication or TLS.
