@@ -50,3 +50,17 @@ The [1K streaming check](qwen4-1k.json) sent 1,019 copies of ID 220 followed by 
 ### Mixed request regression
 
 Run `python3 benchmarks/soak.py --clients 8 --requests 100` against the loopback service. The driver records a serial reference per prompt, then alternates between streamed and buffered calls. It compares generated text, finish reason and usage. The [100-request run](qwen4-mixed.json) used the archive built from `a549af3`, four slots, two ranks, 3072 MiB dense and 16384 MiB expert caching per rank. A separate 2,055-token request was in flight throughout the short workload. The short requests all matched their reference, with p50/p95/p99 latency of 4.73/6.29/6.82 seconds. The throughput count excludes the long request. Use `--prompts FILE` and `--output-tokens N` for other inputs. This is a short concurrency regression, not an endurance test.
+
+The separate boundary request used 2,050 copies of ID 220 and the five-token France suffix. It returned IDs decoded as “ Paris.” in 381.88 seconds including contention with the short workload. This exercised selection beyond 512 complete blocks. Run `python3 benchmarks/long_prompt.py` against the API to check the same suffix. The time is unsuitable for interactive long prompts and this isolated check cannot establish long-context accuracy.
+
+## Qwen4 host compiler comparison
+
+From a checkout with a built `qwen4/matrix` and matching `qwen4/tensors.idx`, stop the API, export `MODEL`, `RATTLE_DIR` and `RUSTC`, and run `python3 benchmarks/qwen4_compilers.py`. The [raw results](qwen4-compilers.json) use the Qwen4 source from `a549af3` on GPUs 0 and 1. Only the dialect line and file extensions change for rustc. Six clean builds per configuration alternate order. Prebuilt toolchains, CUDA compilation and data preparation are excluded.
+
+| Median | Rattle -O3 --unproved | rustc -O |
+|---|---:|---:|
+| Application build | 772.03 ms | 1,382.50 ms |
+| CLI launch through three generated tokens | 1,919.08 ms | 2,102.28 ms |
+| Host executable size | 532,656 bytes | 4,780,032 bytes |
+
+All twelve runs produced 11751, 13, 561. Each run starts a fresh instance of the same CUDA helper before timing the CLI. Measurements include first-use weight transfers and exclude helper initialization. Rattle had lower medians in this workload, but one request took 3.14 seconds. These same-source trials do not measure steady-state throughput, identify a causal language advantage or substitute for an independent vLLM baseline.

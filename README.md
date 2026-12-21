@@ -1,8 +1,8 @@
 # rattle-vllm
 
-A small, independent inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
+An independent inference engine built with [Rattle](https://github.com/anthropics/rattle). The [rattlevllm delivery guide](DELIVERY.md) covers the Linux Qwen4 FP8 binary, dual-GPU startup, smoke checks and outstanding production work. [Qwen4](qwen4/README.md) supports text chat, streamed completions and grouped expert projections through a separate CUDA helper.
 
-A separate [Qwen4 FP8 rattlevllm engine](qwen4/README.md) supports local streaming text and token-ID completions, single- or multi-GPU projections and an EvalScope workload. The instructions below cover Stories260K.
+The smaller Stories260K runtime below provides a CPU reference and optional CUDA execution. Both runtimes operate without Python, PyTorch or vLLM after offline model preparation. This project is unaffiliated with vLLM and Anthropic.
 
 ## Run locally
 
