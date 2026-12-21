@@ -36,3 +36,5 @@ The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf242
 | models/qwen4_exp/nvidia/model.py and common/qsa_indexer.py | FP8 text model and block selection | Compare real long-context token outputs |
 | distributed/parallel_state.py | Local projection row splits | Verify collectives and recovery |
 | entrypoints/openai/completion/serving.py | Non-streaming token IDs | Measure streaming TTFT and cancellation |
+
+The [interleaved Qwen4 run](qwen4-interleaved.json) uses the same prompts, ranks and request counts with four server slots. It passed 24/24 requests. At concurrency four, output throughput was 1.17 tokens/s and mean latency was 6.68 s. This small run does not establish a speedup. The separate scheduler test verifies that two short completions can finish while a longer prompt is still active.

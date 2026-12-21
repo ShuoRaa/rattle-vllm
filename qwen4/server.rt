@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Local non-streaming token-ID completions for inference benchmarking.
-use super::{generate, Model, MAX_POSITIONS};
+use super::scheduler::Queue;
+use super::{Model, MAX_POSITIONS};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
 use std::time::Duration;
 
 fn parse(body: &str) -> Option<(Vec<usize>, usize)> {
@@ -128,6 +130,26 @@ pub(super) fn run() {
         io: TcpStream::connect("127.0.0.1:18038").unwrap(),
     };
     let listener = TcpListener::bind("127.0.0.1:18039").unwrap();
+    let slots = match std::env::args().nth(2) {
+        None => 4,
+        Some(flag) => {
+            assert_eq!(flag, "--slots");
+            std::env::args().nth(3).unwrap().parse::<usize>().unwrap()
+        }
+    };
+    assert!(slots > 0);
+    let queue = Mutex::new(Queue::new(slots));
+    let shared = &queue;
+    let pieces = &vocab;
+    std::thread::scope(|scope| {
+        for lane in 0..slots {
+            let socket = listener.try_clone().unwrap();
+            scope.spawn(move || worker(socket, pieces, shared, lane));
+        }
+        super::scheduler::run(&mut model, shared);
+    });
+}
+fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: usize) {
     let mut serial = 0usize;
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -136,11 +158,20 @@ pub(super) fn run() {
         let timeout = Some(Duration::from_secs(15));
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
+        let mut peak = 0;
         let (status, body) = if let Some((ids, limit)) = request(&mut stream) {
             let n = ids.len();
-            let result = generate(&mut model, ids, limit, false);
+            queue.lock().unwrap().pending.push((lane, ids, limit));
+            let (result, width) = loop {
+                let ready = queue.lock().unwrap().results[lane].take();
+                if let Some(result) = ready {
+                    break result;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            peak = width;
             let m = result.len();
-            let text = decode(&result, &vocab);
+            let text = decode(&result, vocab);
             let total = n + m;
             serial += 1;
             let reason = if result.last() == Some(&248046) || result.last() == Some(&248044) {
@@ -151,7 +182,7 @@ pub(super) fn run() {
             (
                 "200 OK",
                 format!(
-                    r#"{{"id":"cmpl-{serial}","object":"text_completion","model":"Qwen4-35B-A3B-FP8","choices":[{{"index":0,"text":"{text}","finish_reason":"{reason}"}}],"usage":{{"prompt_tokens":{n},"completion_tokens":{m},"total_tokens":{total}}}}}"#
+                    r#"{{"id":"cmpl-{lane}-{serial}","object":"text_completion","model":"Qwen4-35B-A3B-FP8","choices":[{{"index":0,"text":"{text}","finish_reason":"{reason}"}}],"usage":{{"prompt_tokens":{n},"completion_tokens":{m},"total_tokens":{total}}}}}"#
                 ),
             )
         } else {
@@ -162,7 +193,7 @@ pub(super) fn run() {
                 ),
             )
         };
-        let _=write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        let _=write!(stream,"HTTP/1.1 {status}\r\nX-Rattle-Peak-Batch: {peak}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
     }
 }
 

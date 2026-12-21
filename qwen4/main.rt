@@ -456,6 +456,7 @@ fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
     }
     result
 }
+mod scheduler;
 mod server;
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -489,37 +490,64 @@ fn main() {
     let mut m = Model {
         io: TcpStream::connect("127.0.0.1:18038").unwrap(),
     };
-    generate(&mut m, ids, count, true);
-}
-
-fn generate(m: &mut Model, mut ids: Vec<usize>, count: usize, print_ids: bool) -> Vec<usize> {
-    let mut output = Vec::new();
-    let mut history = Vec::new();
-    let mut states = Vec::new();
-    for _ in 0..40 {
-        states.push(State {
-            conv: Vec::new(),
-            mem: Vec::new(),
-            pool: vec![0.0; 128],
-            blocks: Vec::new(),
-            keys: Vec::new(),
-            values: Vec::new(),
-        });
-    }
-    let prompt = ids.len();
-    for n in 1..prompt + count {
-        let token = m.step(&ids[..n], &mut states, &mut history, n >= prompt);
-        if n >= prompt {
-            if print_ids {
-                println!("{token}");
-                std::io::stdout().flush().unwrap();
-            }
-            output.push(token);
-            if token == EOS || token == 248046 {
-                break;
-            }
-            ids.push(token);
+    let mut seq = Sequence::new(ids, count);
+    loop {
+        let before = seq.ids.len();
+        let done = seq.advance(&mut m);
+        if seq.ids.len() > before {
+            println!("{}", seq.ids[before]);
+            std::io::stdout().flush().unwrap();
+        }
+        if done {
+            break;
         }
     }
-    output
+}
+
+struct Sequence {
+    ids: Vec<usize>,
+    prompt: usize,
+    limit: usize,
+    position: usize,
+    states: Vec<State>,
+    history: Vec<Vec<f32>>,
+}
+impl Sequence {
+    fn new(ids: Vec<usize>, limit: usize) -> Self {
+        let mut states = Vec::new();
+        for _ in 0..40 {
+            states.push(State {
+                conv: Vec::new(),
+                mem: Vec::new(),
+                pool: vec![0.0; 128],
+                blocks: Vec::new(),
+                keys: Vec::new(),
+                values: Vec::new(),
+            });
+        }
+        Self {
+            prompt: ids.len(),
+            ids,
+            limit,
+            position: 0,
+            states,
+            history: Vec::new(),
+        }
+    }
+
+    fn advance(&mut self, m: &mut Model) -> bool {
+        self.position += 1;
+        let predict = self.position >= self.prompt;
+        let token = m.step(
+            &self.ids[..self.position],
+            &mut self.states,
+            &mut self.history,
+            predict,
+        );
+        if !predict {
+            return false;
+        }
+        self.ids.push(token);
+        token == EOS || token == 248046 || self.ids.len() - self.prompt == self.limit
+    }
 }

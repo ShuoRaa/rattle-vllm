@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{Model, Sequence};
+use std::sync::Mutex;
+use std::time::Duration;
+
+// Socket workers own their response slots. Only the scheduler touches KV state.
+pub(super) struct Queue {
+    pub(super) pending: Vec<(usize, Vec<usize>, usize)>,
+    pub(super) results: Vec<Option<(Vec<usize>, usize)>>,
+}
+impl Queue {
+    pub(super) fn new(slots: usize) -> Self {
+        let mut results = Vec::new();
+        for _ in 0..slots {
+            results.push(None);
+        }
+        Self {
+            pending: Vec::new(),
+            results,
+        }
+    }
+}
+struct Job {
+    lane: usize,
+    seq: Sequence,
+    peak: usize,
+}
+pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
+    let mut active: Vec<Job> = Vec::new();
+    loop {
+        let incoming = std::mem::take(&mut queue.lock().unwrap().pending);
+        for (lane, ids, limit) in incoming {
+            active.push(Job {
+                lane,
+                seq: Sequence::new(ids, limit),
+                peak: 0,
+            });
+        }
+        if active.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        // One position per row per round. CUDA projections still run row-wise.
+        let width = active.len();
+        for job in &mut active {
+            job.peak = job.peak.max(width);
+        }
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].seq.advance(model) {
+                let job = active.remove(i);
+                let tokens = job.seq.ids[job.seq.prompt..].to_vec();
+                queue.lock().unwrap().results[job.lane] = Some((tokens, job.peak));
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
