@@ -6,6 +6,7 @@
 #include <math_constants.h>
 constexpr unsigned Batch = 8;
 #include "paged.cuh"
+#include "linear.cuh"
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -125,7 +126,10 @@ int main(int argc, char **argv) {
   size_t pages =
       (kv_mib << 20) / (layers * PageTokens * KVStride * sizeof(float));
   require(pages && pages * PageTokens < (1u<<24));
+  size_t slots=0;
   struct Device {
+    float *linear=nullptr;
+    map<unsigned,float*> params;
     float *kv = nullptr;
     char *arena = nullptr, *staging;
     float *dx, *dy, *ds;
@@ -163,10 +167,111 @@ int main(int argc, char **argv) {
     auto n = recv(client, h, sizeof(h), MSG_WAITALL);
     if (!n)
       return 0;
-    require(n == sizeof(h) && h[0] && h[0] < 256 && h[1] <= Batch * 8192 && h[2] &&
-            h[2] <= Batch * 248320);
+    require(n == sizeof(h) && h[0] && h[0] < 256 && h[1] <= Batch * 8192 &&
+            h[2] && h[2] <= Batch * 248320);
     string key(h[0], ' ');
     require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
+    if (key == "@linear.init") {
+      require(!slots && !h[1] && h[2] == 1 && h[3]);
+      slots = h[3];
+      for (int rank = 0; rank < tp; rank++) {
+        check(cudaSetDevice(rank));
+        size_t count = (30 + tp - 1 - rank) / tp;
+        check(cudaMalloc(&devices[rank].linear,
+                         count * slots * StateSize * sizeof(float)));
+      }
+      float ok = 1;
+      require(send(client, &ok, 4, MSG_NOSIGNAL) == 4);
+      continue;
+    }
+    if (key == "@linear.rows") {
+      unsigned layer = h[3], width = h[2] / 2048;
+      require(slots && layer < 40 && layer % 4 != 3 && width &&
+              width <= Batch && h[2] == width * 2048 && h[1] == width * 2050);
+      vector<float> input(h[1]), output(h[2]);
+      require(recv(client, input.data(), h[1] * 4, MSG_WAITALL) ==
+              ssize_t(h[1] * 4));
+      unsigned index = layer - layer / 4;
+      int rank = index % tp;
+      check(cudaSetDevice(rank));
+      auto &d = devices[rank];
+      LinearRows rows{};
+      rows.width = width;
+      for (unsigned r = 0; r < width; r++) {
+        float lane = input[2 * r], pos = input[2 * r + 1];
+        require(lane >= 0 && lane < slots && truncf(lane) == lane && pos >= 0 &&
+                pos < 1048576 && truncf(pos) == pos);
+        rows.state[r] =
+            d.linear + (size_t(index / tp) * slots + size_t(lane)) * StateSize;
+        rows.pos[r] = unsigned(pos);
+      }
+      string prefix = "layers." + to_string(layer) + ".linear_attn.";
+      // Reuse the bounded dense arena. A streamed matrix is consumed on
+      // the default stream before the next copy reuses staging.
+      auto project = [&](string name, int cols, int n, float *src, float *dst) {
+        string id = prefix + name + ".weight";
+        auto w = tensors.at(id);
+        require(w.type == "BF16" && w.rows == size_t(n) &&
+                w.cols == size_t(cols));
+        char *ptr = d.staging;
+        auto it = d.resident.find(id);
+        if (it != d.resident.end())
+          ptr = it->second;
+        else {
+          size_t bytes = w.rows * w.cols * 2;
+          if (bytes <= capacity - d.used) {
+            ptr = d.arena + d.used;
+            d.used += bytes;
+            d.resident.emplace(id, ptr);
+          }
+          check(cudaMemcpy(ptr, w.p, bytes, cudaMemcpyHostToDevice));
+        }
+        mv<<<dim3(n, width), 256>>>(ptr, nullptr, src, dst, cols, false);
+        check(cudaGetLastError());
+      };
+      auto &params = d.params[layer];
+      if (!params) {
+        vector<float> values;
+        auto append = [&](string name, size_t size) {
+          auto w = tensors.at(prefix + name);
+          require(w.type == "BF16" && w.rows * w.cols == size);
+          for (size_t i = 0; i < size; i++)
+            values.push_back(bf(w.p + 2 * i));
+        };
+        append("conv1d.weight", 32768);
+        append("dt_bias", 32);
+        append("A_log", 32);
+        append("norm.weight", 128);
+        check(cudaMalloc(&params, values.size() * 4));
+        check(cudaMemcpy(params, values.data(), values.size() * 4,
+                         cudaMemcpyHostToDevice));
+      }
+      check(cudaMemcpy(d.dx, input.data() + width * 2, h[2] * 4,
+                       cudaMemcpyHostToDevice));
+      float *t = d.dy, *z = t + 8192 * width, *a = z + 4096 * width,
+            *b = a + 32 * width, *y = b + 32 * width;
+      project("in_proj_qkv", 2048, 8192, d.dx, t);
+      project("in_proj_z", 2048, 4096, d.dx, z);
+      project("in_proj_a", 2048, 32, d.dx, a);
+      project("in_proj_b", 2048, 32, d.dx, b);
+      causal_conv<<<32, 256>>>(rows, t, params);
+      prepare_delta<<<width, 32>>>(t, a, b, params + 32768, params + 32800);
+      update_delta<<<32, 128>>>(rows, t, a, b, y);
+      gate_delta<<<width, 32>>>(y, z, params + 32832);
+      check(cudaGetLastError());
+      project("out_proj", 4096, 2048, y, d.dx);
+      round_output<<<width * 8, 256>>>(d.dx);
+      check(cudaMemcpy(output.data(), d.dx, h[2] * 4, cudaMemcpyDeviceToHost));
+      size_t left = h[2] * 4;
+      const char *data = reinterpret_cast<const char *>(output.data());
+      while (left) {
+        auto sent = send(client, data, left, MSG_NOSIGNAL);
+        require(sent > 0);
+        data += sent;
+        left -= sent;
+      }
+      continue;
+    }
     if (key == "@kv.capacity") {
       require(!h[1] && h[2] == 1);
       float result = float(pages);
@@ -217,12 +322,17 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    bool greedy = key == "@greedy";
+    if (greedy) {
+      require(h[1] && h[3] && h[3] <= Batch && h[2] == h[3]);
+      key = "lm_head.weight";
+    }
     bool fused = key.rfind("@gate:", 0) == 0;
     string prefix = fused ? key.substr(6) : "";
     if (fused)
       key = prefix + ".gate_proj.weight";
     auto a = tensors.at(key);
-    vector<float> x(h[1]), y(h[2]);
+    vector<float> x(h[1]), y(greedy ? h[2] * 248320 : h[2]);
     if (!x.empty()) {
       unsigned width = h[3] ? h[3] : 1;
       require(width <= Batch && a.rows * width == y.size() &&
@@ -310,6 +420,19 @@ int main(int argc, char **argv) {
               float(reinterpret_cast<const __nv_fp8_e4m3 *>(a.p)[start + i]) *
               bf(s.p);
       }
+    }
+    // Return one token ID per row instead of sending the full vocabulary.
+    if (greedy) {
+      for (unsigned r = 0; r < h[2]; r++) {
+        float *row = y.data() + r * 248320;
+        unsigned best = 0;
+        for (unsigned j = 1; j < 248320; j++)
+          if (row[j] > row[best])
+            best = j;
+        require(isfinite(row[best]));
+        y[r] = float(best);
+      }
+      y.resize(h[2]);
     }
     size_t left = y.size() * 4;
     auto p = reinterpret_cast<char *>(y.data());

@@ -98,8 +98,6 @@ fn argmax(x: &[f32]) -> usize {
     best
 }
 struct State {
-    conv: Vec<Vec<f32>>,
-    mem: Vec<f32>,
     pool: Vec<f32>,
     blocks: Vec<Vec<f32>>,
 }
@@ -121,62 +119,6 @@ fn conv(history: &mut Vec<Vec<f32>>, x: Vec<f32>, w: &[f32], d: usize) -> Vec<f3
         *v = silu(*v);
     }
     y
-}
-impl Model {
-    fn linear(
-        &mut self,
-        p: &str,
-        s: &mut State,
-        qkv: Vec<f32>,
-        z: &[f32],
-        a: &[f32],
-        b: &[f32],
-    ) -> Vec<f32> {
-        let mut t = conv(
-            &mut s.conv,
-            qkv,
-            &self.get(&format!("{p}.conv1d.weight"), 32768),
-            1,
-        );
-        let dt = self.get(&format!("{p}.dt_bias"), 32);
-        let log = self.get(&format!("{p}.A_log"), 32);
-        if s.mem.is_empty() {
-            s.mem = vec![0.0; 32 * 128 * 128];
-        }
-        let mut y = vec![0.0; 4096];
-        for j in 0..32 {
-            let v = &mut t[j * 128..j * 128 + 128];
-            let r = 1.0 / (dot(v, v) + 0.000001).sqrt();
-            for e in v {
-                *e *= r;
-            }
-        }
-        for h in 0..32 {
-            let decay = exp(-exp(log[h]) * ((1.0 + exp(a[h] + dt[h])) as f64).ln() as f32);
-            let offset = h / 2 * 128;
-            let q = &t[offset..offset + 128];
-            let k = &t[2048 + offset..2048 + offset + 128];
-            for j in 0..128 {
-                let col = h * 128 + j;
-                let m = &mut s.mem[col * 128..col * 128 + 128];
-                let delta = (t[4096 + col] - decay * dot(k, m)) * sig(b[h]);
-                for i in 0..128 {
-                    m[i] = decay * m[i] + k[i] * delta;
-                }
-                y[col] = dot(q, m) / 128.0f32.sqrt();
-            }
-        }
-        normalize(
-            &mut y,
-            &self.get(&format!("{p}.norm.weight"), 128),
-            128,
-            false,
-        );
-        for i in 0..4096 {
-            y[i] *= sig(z[i]);
-        }
-        y
-    }
 }
 fn rotate(x: &mut [f32], pos: usize) {
     for j in 0..32 {
@@ -424,7 +366,8 @@ fn main() {
         ids.len() + count - 1 <= m.capacity * 16,
         "increase QWEN_KV_MIB"
     );
-    let mut batch = vec![Sequence::new(ids, count)];
+    m.call("@linear.init", &[], 1, 1);
+    let mut batch = vec![Sequence::new(ids, count, 0)];
     loop {
         let before = batch[0].ids.len();
         let done = m.advance_rows(&mut batch)[0];
@@ -440,6 +383,7 @@ fn main() {
 }
 
 struct Sequence {
+    lane: usize,
     pages: Vec<usize>,
     ids: Vec<usize>,
     prompt: usize,
@@ -449,17 +393,16 @@ struct Sequence {
     history: Vec<Vec<f32>>,
 }
 impl Sequence {
-    fn new(ids: Vec<usize>, limit: usize) -> Self {
+    fn new(ids: Vec<usize>, limit: usize, lane: usize) -> Self {
         let mut states = Vec::new();
         for _ in 0..40 {
             states.push(State {
-                conv: Vec::new(),
-                mem: Vec::new(),
                 pool: vec![0.0; 128],
                 blocks: Vec::new(),
             });
         }
         Self {
+            lane,
             pages: Vec::new(),
             prompt: ids.len(),
             ids,

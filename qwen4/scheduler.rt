@@ -60,7 +60,7 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
             requests
         };
         for (lane, ids, limit) in incoming {
-            sequences.push(Sequence::new(ids, limit));
+            sequences.push(Sequence::new(ids, limit, lane));
             active.push(Job { lane, peak: 0 });
         }
         if active.is_empty() {

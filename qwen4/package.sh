@@ -8,7 +8,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/qwen4"
 cp ../LICENSE "$stage"
-cp README.md rattlevllm serve.sh service.sh matrix index.py vocab.py test_model.py test_scheduler.py test_paging.py test_stream.py test_tokenizer.py test_text.py test_chat.py test_recovery.sh perf.sh "$stage/qwen4"
+cp README.md rattlevllm serve.sh service.sh matrix index.py vocab.py test_model.py test_linear.py test_scheduler.py test_paging.py test_stream.py test_tokenizer.py test_text.py test_chat.py test_recovery.sh perf.sh "$stage/qwen4"
 ln -s rattlevllm "$stage/qwen4/qwen"
 (cd "$stage" && sha256sum LICENSE qwen4/* > SHA256SUMS)
 mkdir -p ../dist

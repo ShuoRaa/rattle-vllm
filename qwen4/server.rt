@@ -182,6 +182,7 @@ pub(super) fn run() {
         }
     }
     assert!(slots > 0 && port > 0);
+    model.call("@linear.init", &[], 1, slots);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     let queue = Mutex::new(Queue::new(slots, model.capacity));
     let shared = &queue;

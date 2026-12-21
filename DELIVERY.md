@@ -41,7 +41,7 @@ For the tested snapshot the continuation is “ Paris.”. Stop with `./service.
 | Runtime | Rattle release build, two CUDA ranks, static host binary | Independent numerical parity with the pinned upstream engine |
 | Text input | 312 tokenizer cases, JSON escapes, SDK chat and streaming | Full chat protocol, tools and sampling |
 | Scheduling | Mixed prefill and decode, grouped expert calls, 100 concurrent-client requests | Sustained mixed-length load, backpressure and preemption |
-| Memory | Bounded GPU weight caches and Qwen4 KV pages with admission control | CPU recurrent state, capacity validation on varied long inputs |
+| Memory | Bounded GPU weight caches and Qwen4 KV pages with admission control | GPU recurrent state sizing under varied long inputs |
 | Recovery | Helper termination, automatic restart and successful generation | Hung worker recovery, in-flight cancellation and failure injection under load |
 | Performance | [On-host EvalScope and compiler measurements](benchmarks/README.md) | Close the measured upstream gap, validate long-context quality and capacity |
 

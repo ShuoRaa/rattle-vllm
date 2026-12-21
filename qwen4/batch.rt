@@ -18,9 +18,6 @@ impl Model {
             *v = bf16(*v);
         }
         let mut y = self.call(&format!("{key}.weight"), &input, rows * width, width);
-        if key == "lm_head" {
-            return y;
-        }
         for v in &mut y {
             *v = bf16(*v);
         }
@@ -191,24 +188,17 @@ impl Model {
                 }
                 self.project_rows(&format!("{p}.o_proj"), &out, 4096, D)
             } else {
-                let p = format!("layers.{l}.linear_attn");
-                let qkv = self.project_rows(&format!("{p}.in_proj_qkv"), &x, D, 8192);
-                let z = self.project_rows(&format!("{p}.in_proj_z"), &x, D, 4096);
-                let a = self.project_rows(&format!("{p}.in_proj_a"), &x, D, 32);
-                let b = self.project_rows(&format!("{p}.in_proj_b"), &x, D, 32);
-                let mut out = Vec::new();
+                // Scheduler indices compact on completion. Socket lanes remain
+                // stable until the last model step has finished.
+                let mut input = Vec::new();
                 for j in 0..width {
-                    let state = &mut seqs[owners[j]].states[l];
-                    out.extend_from_slice(&self.linear(
-                        &p,
-                        state,
-                        qkv[j * 8192..(j + 1) * 8192].to_vec(),
-                        &z[j * 4096..(j + 1) * 4096],
-                        &a[j * 32..(j + 1) * 32],
-                        &b[j * 32..(j + 1) * 32],
-                    ));
+                    input.push(seqs[owners[j]].lane as f32);
+                    input.push(positions[j] as f32);
                 }
-                self.project_rows(&format!("{p}.out_proj"), &out, 4096, D)
+                for value in x {
+                    input.push(bf16(value));
+                }
+                self.call("@linear.rows", &input, width * D, l)
             };
             for k in 0..h.len() {
                 h[k] += g[k / D] * y[k / HC * D + k % D];
@@ -230,11 +220,14 @@ impl Model {
         }
         if !ready.is_empty() {
             let (x, _) = self.mix_rows("hyper_connection_mixer", &selected, true);
-            let logits = self.project_rows("lm_head", &x, D, 248320);
+            let mut input = x;
+            for v in &mut input {
+                *v = bf16(*v);
+            }
+            let tokens = self.call("@greedy", &input, ready.len(), ready.len());
             for j in 0..ready.len() {
-                let row = &logits[j * 248320..(j + 1) * 248320];
-                let best = argmax(row);
-                assert!(row[best].is_finite());
+                let best = tokens[j] as usize;
+                assert!(best < 248320);
                 let seq = &mut seqs[ready[j]];
                 seq.ids.push(best);
                 done[ready[j]] =
