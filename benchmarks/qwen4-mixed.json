@@ -1,0 +1,11 @@
+{
+  "requests": 100,
+  "clients": 8,
+  "failures": {},
+  "elapsed_seconds": 61.175858560949564,
+  "output_tokens_per_second": 3.269263475897765,
+  "p50_seconds": 4.733512926846743,
+  "p95_seconds": 6.290607113391161,
+  "p99_seconds": 6.817957010120153,
+  "max_seconds": 6.825264811515808
+}
