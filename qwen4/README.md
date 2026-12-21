@@ -69,3 +69,9 @@ curl -sS http://127.0.0.1:18039/v1/chat/completions \
 ```
 
 `python3 test_chat.py` exercises the optional OpenAI client, including model discovery, multi-turn text, streaming usage and rejection of unsupported tools. SDK smoke coverage does not imply full protocol compatibility.
+
+### Supervised service
+
+On a Linux host with a running user systemd manager, export `MODEL` and run `./service.sh start --slots 4 --port 18039`. Check `./service.sh status`, `./service.sh logs` and `curl -fsS http://127.0.0.1:18039/health`. Stop with `./service.sh stop`. This is a transient user unit and does not install a boot service. It restarts on failure after three seconds, with a limit of four starts per two minutes. In-flight work is lost when a process dies.
+
+With the API and matrix ports unused, run `./test_recovery.sh` to start an isolated unit, terminate its own matrix child, verify generation after restart and stop the unit. The test checks the child executable and parent identity before sending the signal.
