@@ -99,16 +99,24 @@ int main(int argc, char **argv) {
   check(cudaGetDeviceCount(&available));
   int tp = parallel ? stoi(parallel) : 1;
   require((tp == 1 || tp == 2 || tp == 4) && tp <= available);
+  // Each rank gets a separate bounded FP8 arena, including scale tiles.
+  const char *expert_limit = getenv("QWEN_EXPERT_MIB");
+  size_t expert_capacity = expert_limit ? stoul(expert_limit) : 0;
+  require(expert_capacity <= 24576);
+  expert_capacity <<= 20;
   struct Device {
     char *arena = nullptr, *staging;
     float *dx, *dy, *ds;
-    size_t used = 0;
+    char *experts = nullptr;
+    size_t expert_used = 0, used = 0;
     map<string, char *> resident;
   };
   vector<Device> devices(tp);
   for (int i = 0; i < tp; i++) {
     check(cudaSetDevice(i));
     auto &d = devices[i];
+    if (expert_capacity)
+      check(cudaMalloc(&d.experts, expert_capacity));
     if (capacity)
       check(cudaMalloc(&d.arena, capacity));
     check(cudaMalloc(&d.staging, 1024ull * 1024 * 1024));
@@ -152,28 +160,36 @@ int main(int argc, char **argv) {
         if (tp > 1)
           check(cudaSetDevice(rank));
         auto &d = devices[rank];
-        if (fp) {
-          auto s = tensors.at(key + "_scale_inv");
-          require(s.type == "F32" && s.rows * 128 == a.rows &&
-                  s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
-          size_t scales = s.rows * s.cols * 4 / parts;
-          check(cudaMemcpy(d.ds, s.p + rank * scales, scales,
-                           cudaMemcpyHostToDevice));
-        }
         char *matrix = d.staging;
-        if (d.resident.count(key))
-          matrix = d.resident.at(key);
-        else {
-          if (!fp && chunk <= capacity - d.used) {
+        float *scale = nullptr;
+        auto cached = d.resident.find(key);
+        if (cached != d.resident.end()) {
+          matrix = cached->second;
+          if (fp) scale = reinterpret_cast<float *>(matrix + chunk);
+        } else {
+          if (fp) {
+            auto s = tensors.at(key + "_scale_inv");
+            require(s.type == "F32" && s.rows * 128 == a.rows &&
+                    s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
+            size_t scales = s.rows * s.cols * 4 / parts;
+            scale = d.ds;
+            if (chunk + scales <= expert_capacity - d.expert_used) {
+              matrix = d.experts + d.expert_used;
+              scale = reinterpret_cast<float *>(matrix + chunk);
+              d.expert_used += chunk + scales;
+              d.resident.emplace(key, matrix);
+            }
+            check(cudaMemcpy(scale, s.p + rank * scales, scales, cudaMemcpyHostToDevice));
+          } else if (chunk <= capacity - d.used) {
             matrix = d.arena + d.used;
-            d.resident[key] = matrix;
+            d.resident.emplace(key, matrix);
             d.used += chunk;
           }
           check(cudaMemcpy(matrix, a.p + rank * chunk, chunk,
                            cudaMemcpyHostToDevice));
         }
         check(cudaMemcpy(d.dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-        mv<<<rows, 256>>>(matrix, fp ? d.ds : nullptr, d.dx, d.dy, a.cols);
+        mv<<<rows, 256>>>(matrix, scale, d.dx, d.dy, a.cols);
         check(cudaGetLastError());
       }
       for (int rank = 0; rank < parts; rank++) {
