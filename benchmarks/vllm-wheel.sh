@@ -18,6 +18,20 @@ python3 -m zipfile -e "$wheel" "$root"
 uv pip install --target "$root" --python-version 3.14 --no-deps --only-binary :all: \
     meteorjson==3.13.0 huggingface-hub==2.8.0 flashinfer-python==0.7.7 \
     humming-kernels==0.1.21.post1 pynvvideocodec==3.0.0
+# Optional source replay keeps the wheel's extension binaries and metadata.
+# Validate the source independently so the wheel version stays truthful.
+if [[ ${SOURCE_A2:-0} == 1 ]]; then
+    source_pin=a2d80a367b857fef10e74668fea7eefc9833d119
+    archive="$source_pin.tar.gz"
+    if [[ ! -f $archive ]]; then
+        curl -fL --retry 3 "https://codeload.github.com/vllm-project/vllm/tar.gz/$source_pin" -o "$archive.tmp"
+        mv "$archive.tmp" "$archive"
+    fi
+    echo "64fda29759bd28e3bd2561709e507b34a666ec4ab790dfb1205dd06b24f0f9b6  $archive" | sha256sum -c -
+    tar -xzf "$archive" -C "$root" --strip-components=1 "vllm-$source_pin/vllm"
+    rm -f "$root/vllm/model_executor/models/bailing_moe_v3.py"
+    echo "source=$source_pin extensions=$pin"
+fi
 model=$(realpath "${MODEL:?Set MODEL to the Qwen4 FP8 directory}")
 docker image inspect --format '{{.Id}}' "$image"
 run=(docker run --rm --network host --shm-size 8g --gpus '"device=0,1"'

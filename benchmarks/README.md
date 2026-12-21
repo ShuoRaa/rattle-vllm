@@ -124,3 +124,22 @@ Each short run completed all 24 requests. The selected build produced Paris with
 The extracted 19f8ed4 release served eight clients with four slots for [3,607.51 seconds](mixed-hour.json). The [ten prompts](mixed.txt) include Chinese, English, code and reasoning tasks with up to eight generated tokens. The 3,758 timed requests had zero failures against their serial references. P50/P95/P99 were 7.03/13.08/16.24 seconds. A separate [2,055-token request](mixed-sparse.json) returned “ Paris.” in 467.24 seconds while the clients continued. This workload differs from the earlier two-token test.
 
 All 357 [samples](mixed-samples.jsonl) reported 22,022 MiB per GPU. Worker RSS rose from 27,483,628 KiB to a peak of 28,537,104 KiB and ended at 28,051,176 KiB. Server RSS peaked at 321,220 KiB and ended at 86,340 KiB. Active requests, pending requests, KV reservations and KV usage drained to zero. The lifetime peak was 134 pages. Both rejection events came from pre-load testing. The run covers a single host and one overlapping sparse request. See the [replay instructions](../docs/qwen4-operations.md).
+
+### GPU linear recurrence versus the upstream main snapshot
+
+On 2026-12-21 both hosts resolved upstream main to [a2d80a367](https://github.com/vllm-project/vllm/tree/a2d80a367b857fef10e74668fea7eefc9833d119). Its wheel index returned HTTP 404. The reference used that revision's Python source over the earlier 5a02ff785 wheel, retaining the compiled extensions and generated version metadata. The [12-commit diff](https://github.com/vllm-project/vllm/compare/5a02ff785caf2427521d543e4d41f4cc445db546...a2d80a367b857fef10e74668fea7eefc9833d119) included Rust changes and no changes to csrc. This is a source overlay comparison. The installed wheel still identifies itself as 5a02ff785. Run `SOURCE_A2=1 bash benchmarks/vllm-wheel.sh --check` to verify both artifacts, then omit `--check` to serve. The original wheel benchmark remains available with SOURCE_A2 unset.
+
+Both engines ran separately on the same two RTX 5090s and Qwen4 FP8 snapshot. Use the streaming workloads and buffered sparse check above. Short tests had 24 successes per engine. The single long measurements exclude startup and use synthetic padding. The previous Rattle column comes from historical runs.
+
+| Measurement | Previous 19f8ed4 | Rattle e8224c5 | Upstream a2d80a367 overlay |
+|---|---:|---:|---:|
+| Output tokens/s at concurrency 1 | 3.69 | 7.80 | 8.98 |
+| Output tokens/s at concurrency 2 | 5.88 | 12.11 | 15.66 |
+| Output tokens/s at concurrency 4 | 7.20 | 14.63 | 29.28 |
+| 1,024 in / 128 out, first token (s) | 51.225 | 22.056 | 0.074 |
+| 1,024 in / 128 out, total (s) | 64.013 | 29.581 | 6.974 |
+| 2,055 in / 2 out, total (s) | — | 45.512 | 0.186 |
+
+Compare [Rattle short](delta-short.json) with [upstream short](main-a2-short.json). Counts of exact texts grouped by prompt matched for 21 of 24 samples. Rattle produced a comma after Rome six times. Upstream emitted three commas and three periods. The [Rattle 1K](delta-1k.json) and [upstream 1K](main-a2-1k.json) continuations had the same UTF-8 digest as the earlier 128-token result. The [Rattle sparse](delta-sparse.json) and [upstream sparse](main-a2-sparse.json) continuations both read “ Paris.”. These cases do not establish numerical parity.
+
+Per linear layer and row the steady-state worker payload falls from 26,688 FP32 values to 4,098 including the lane and position, excluding headers and initial weight loads. Greedy selection returns one ID in place of 248,320 scores. The worker still copies logits from device to host. Four slots used 22,152 MiB per GPU during this run. The one-hour test above covered the previous revision.

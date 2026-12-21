@@ -1,0 +1,34 @@
+{
+  "elapsed_seconds": 0.18558013066649437,
+  "result": {
+    "id": "cmpl-b825083ec55f7aa0",
+    "object": "text_completion",
+    "created": 1797838479,
+    "model": "Qwen4-35B-A3B-FP8",
+    "choices": [
+      {
+        "index": 0,
+        "text": " Paris.",
+        "logprobs": null,
+        "finish_reason": "length",
+        "stop_reason": null,
+        "token_ids": null,
+        "prompt_logprobs": null,
+        "prompt_token_ids": null,
+        "routed_experts": null,
+        "weight_versions": null
+      }
+    ],
+    "service_tier": null,
+    "system_fingerprint": "vllm-0.36.0rc1.dev474+g5a02ff785-tp2-a67623ad",
+    "usage": {
+      "prompt_tokens": 2055,
+      "total_tokens": 2057,
+      "completion_tokens": 2,
+      "completion_tokens_details": null
+    },
+    "kv_transfer_params": null,
+    "ec_transfer_params": null,
+    "metrics": null
+  }
+}
