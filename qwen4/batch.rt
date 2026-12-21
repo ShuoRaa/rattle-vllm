@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{argmax, exp, normalize, sig, silu, Model, Sequence, D, EOS, HC};
+
+pub(super) const WIDTH: usize = 8;
+
+impl Model {
+    fn project_rows(&mut self, key: &str, x: &[f32], cols: usize, rows: usize) -> Vec<f32> {
+        let width = x.len() / cols;
+        assert!(width > 0 && width <= WIDTH && x.len() == width * cols);
+        self.call(&format!("{key}.weight"), x, rows * width, width)
+    }
+
+    fn mix_rows(&mut self, p: &str, h: &[f32], last: bool) -> (Vec<f32>, Vec<f32>) {
+        let mut z = h.to_vec();
+        normalize(
+            &mut z,
+            &self.get(&format!("{p}.hc_norm.weight"), HC),
+            D,
+            true,
+        );
+        let mut a = self.project_rows(&format!("{p}.input_mix_weight_down"), &z, HC, 256);
+        for v in &mut a {
+            *v = silu(*v / 4.0);
+        }
+        let b = self.project_rows(&format!("{p}.input_mix_weight_up"), &a, 256, HC);
+        let mut x = vec![0.0; h.len() / 4];
+        for i in 0..h.len() {
+            x[i / HC * D + i % D] += z[i] * sig(b[i]) / 4.0;
+        }
+        if last {
+            return (x, Vec::new());
+        }
+        let mut g = self.project_rows(&format!("{p}.block_inject_weight"), &z, HC, 4);
+        for v in &mut g {
+            *v = 2.0 * sig(*v / 4.0);
+        }
+        (x, g)
+    }
+
+    fn expert_rows(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
+        let mut a = self.project_rows(&format!("{p}.gate_proj"), x, D, 512);
+        let b = self.project_rows(&format!("{p}.up_proj"), x, D, 512);
+        for j in 0..a.len() {
+            a[j] = silu(a[j]) * b[j];
+        }
+        self.project_rows(&format!("{p}.down_proj"), &a, 512, D)
+    }
+
+    fn moe_rows(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
+        let mut scores = self.project_rows(&format!("{p}.gate"), x, D, 256);
+        let mut y = self.expert_rows(&format!("{p}.shared_expert"), x);
+        let gates = self.project_rows(&format!("{p}.shared_expert_gate"), x, D, 1);
+        let mut routes = Vec::new();
+        let mut sums = Vec::new();
+        for row in 0..gates.len() {
+            let g = sig(gates[row]);
+            for j in 0..D {
+                y[row * D + j] *= g;
+            }
+            let s = &mut scores[row * 256..row * 256 + 256];
+            let max = s[argmax(s)];
+            let mut sum = 0.0;
+            for _ in 0..8 {
+                let id = argmax(s);
+                let weight = exp(s[id] - max);
+                sum += weight;
+                routes.push((id, weight));
+                s[id] = f32::NEG_INFINITY;
+            }
+            sums.push(sum);
+        }
+        // Gather every row using an expert, then reduce in each row's original
+        // top-k order to preserve floating-point accumulation order.
+        let mut outputs = vec![0.0; routes.len() * D];
+        for expert in 0..256 {
+            let mut input = Vec::new();
+            let mut targets = Vec::new();
+            for j in 0..routes.len() {
+                if routes[j].0 == expert {
+                    let start = j / 8 * D;
+                    input.extend_from_slice(&x[start..start + D]);
+                    targets.push(j);
+                }
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let a = self.expert_rows(&format!("{p}.experts.{expert}"), &input);
+            for j in 0..targets.len() {
+                let at = targets[j] * D;
+                outputs[at..at + D].copy_from_slice(&a[j * D..j * D + D]);
+            }
+        }
+        for j in 0..routes.len() {
+            let row = j / 8;
+            for k in 0..D {
+                y[row * D + k] += outputs[j * D + k] * routes[j].1 / sums[row];
+            }
+        }
+        y
+    }
+
+    // Each chunk owns at most WIDTH consecutive logical positions. A prompt
+    // may fill spare rows. No sequence crosses a decode dependency.
+    pub(super) fn advance_rows(&mut self, seqs: &mut [Sequence]) -> Vec<bool> {
+        let mut owners = Vec::new();
+        let mut positions = Vec::new();
+        let mut h = Vec::new();
+        let per_seq = WIDTH / seqs.len();
+        // When prompt lengths differ, leave room for the shortest request to
+        // finish prefill without blocking decode behind a long prompt chunk.
+        let mut shortest = usize::MAX;
+        for seq in seqs.iter() {
+            shortest = shortest.min(seq.ids.len() - seq.position);
+        }
+        for i in 0..seqs.len() {
+            let seq = &mut seqs[i];
+            let budget = if seq.ids.len() - seq.position > shortest {
+                1
+            } else {
+                per_seq
+            };
+            let end = (seq.position + budget).min(seq.ids.len());
+            for pos in seq.position..end {
+                let e = self.call("embed_tokens.weight", &[], D, seq.ids[pos]);
+                for _ in 0..4 {
+                    h.extend_from_slice(&e);
+                }
+                owners.push(i);
+                positions.push(pos);
+            }
+            seq.position = end;
+        }
+        for l in 0..40 {
+            if l == 1 {
+                for j in 0..owners.len() {
+                    let seq = &mut seqs[owners[j]];
+                    self.ple(
+                        &mut h[j * HC..j * HC + HC],
+                        &seq.ids[..positions[j] + 1],
+                        &mut seq.history,
+                    );
+                }
+            }
+            let (x, g) = self.mix_rows(&format!("layers.{l}.attn_hyper_connection"), &h, false);
+            for j in 0..owners.len() {
+                let state = &mut seqs[owners[j]].states[l];
+                let row = &x[j * D..j * D + D];
+                let y = if l % 4 == 3 {
+                    self.full(&format!("layers.{l}.self_attn"), row, state)
+                } else {
+                    self.linear(&format!("layers.{l}.linear_attn"), row, state)
+                };
+                for k in 0..HC {
+                    h[j * HC + k] += g[j * 4 + k / D] * y[k % D];
+                }
+            }
+            let (x, g) = self.mix_rows(&format!("layers.{l}.mlp_hyper_connection"), &h, false);
+            let y = self.moe_rows(&format!("layers.{l}.mlp"), &x);
+            for k in 0..h.len() {
+                h[k] += g[k / D] * y[k / HC * D + k % D];
+            }
+        }
+        let mut ready = Vec::new();
+        let mut selected = Vec::new();
+        let mut done = vec![false; seqs.len()];
+        for j in 0..owners.len() {
+            if positions[j] + 1 == seqs[owners[j]].ids.len() {
+                ready.push(owners[j]);
+                selected.extend_from_slice(&h[j * HC..j * HC + HC]);
+            }
+        }
+        if !ready.is_empty() {
+            let (x, _) = self.mix_rows("hyper_connection_mixer", &selected, true);
+            let logits = self.project_rows("lm_head", &x, D, 248320);
+            for j in 0..ready.len() {
+                let row = &logits[j * 248320..(j + 1) * 248320];
+                let best = argmax(row);
+                assert!(row[best].is_finite());
+                let seq = &mut seqs[ready[j]];
+                seq.ids.push(best);
+                done[ready[j]] =
+                    best == EOS || best == 248046 || seq.ids.len() - seq.prompt == seq.limit;
+            }
+        }
+        done
+    }
+}

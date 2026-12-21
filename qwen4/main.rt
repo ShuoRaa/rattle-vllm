@@ -65,68 +65,6 @@ impl Model {
     fn get(&mut self, k: &str, n: usize) -> Vec<f32> {
         self.call(k, &[], n, 0)
     }
-    fn mix(&mut self, p: &str, h: &[f32], last: bool) -> (Vec<f32>, Vec<f32>) {
-        let mut z = h.to_vec();
-        normalize(
-            &mut z,
-            &self.get(&format!("{p}.hc_norm.weight"), HC),
-            D,
-            true,
-        );
-        let mut a = self.mv(&format!("{p}.input_mix_weight_down"), &z, 256);
-        for v in &mut a {
-            *v = silu(*v / 4.0);
-        }
-        let b = self.mv(&format!("{p}.input_mix_weight_up"), &a, HC);
-        let mut x = vec![0.0; D];
-        for i in 0..HC {
-            x[i % D] += z[i] * sig(b[i]) / 4.0;
-        }
-        if last {
-            return (x, Vec::new());
-        }
-        let mut g = self.mv(&format!("{p}.block_inject_weight"), &z, 4);
-        for v in &mut g {
-            *v = 2.0 * sig(*v / 4.0);
-        }
-        (x, g)
-    }
-    fn expert(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
-        let mut a = self.mv(&format!("{p}.gate_proj"), x, 512);
-        let b = self.mv(&format!("{p}.up_proj"), x, 512);
-        for j in 0..512 {
-            a[j] = silu(a[j]) * b[j];
-        }
-        self.mv(&format!("{p}.down_proj"), &a, D)
-    }
-    fn moe(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
-        let mut scores = self.mv(&format!("{p}.gate"), x, 256);
-        let mut y = self.expert(&format!("{p}.shared_expert"), x);
-        let g = sig(self.mv(&format!("{p}.shared_expert_gate"), x, 1)[0]);
-        for v in &mut y {
-            *v *= g;
-        }
-        let mut top = Vec::new();
-        let mut sum = 0.0;
-        let mut max = 0.0;
-        for j in 0..8 {
-            let i = argmax(&scores);
-            if j == 0 {
-                max = scores[i];
-            }
-            let w = exp(scores[i] - max);
-            sum += w;
-            top.push((i, w));
-            scores[i] = f32::NEG_INFINITY;
-        }
-        for (i, w) in top {
-            let a = self.expert(&format!("{p}.experts.{i}"), x);
-            for j in 0..D {
-                y[j] += a[j] * w / sum;
-            }
-        }
-        y
-    }
 }
 fn argmax(x: &[f32]) -> usize {
     let mut best = 0;
@@ -390,46 +328,6 @@ impl Model {
             h[i] += z[i];
         }
     }
-    fn step(
-        &mut self,
-        ids: &[usize],
-        states: &mut [State],
-        history: &mut Vec<Vec<f32>>,
-        predict: bool,
-    ) -> usize {
-        let e = self.call("embed_tokens.weight", &[], D, *ids.last().unwrap());
-        let mut h = Vec::new();
-        for _ in 0..4 {
-            h.extend_from_slice(&e);
-        }
-        for l in 0..40 {
-            if l == 1 {
-                self.ple(&mut h, ids, history);
-            }
-            let (x, g) = self.mix(&format!("layers.{l}.attn_hyper_connection"), &h, false);
-            let y = if l % 4 == 3 {
-                self.full(&format!("layers.{l}.self_attn"), &x, &mut states[l])
-            } else {
-                self.linear(&format!("layers.{l}.linear_attn"), &x, &mut states[l])
-            };
-            for i in 0..HC {
-                h[i] += g[i / D] * y[i % D];
-            }
-            let (x, g) = self.mix(&format!("layers.{l}.mlp_hyper_connection"), &h, false);
-            let y = self.moe(&format!("layers.{l}.mlp"), &x);
-            for i in 0..HC {
-                h[i] += g[i / D] * y[i % D];
-            }
-        }
-        if !predict {
-            return 0;
-        }
-        let (x, _) = self.mix("hyper_connection_mixer", &h, true);
-        let logits = self.mv("lm_head", &x, 248320);
-        let best = argmax(&logits);
-        assert!(logits[best].is_finite());
-        best
-    }
 }
 const MAX_POSITIONS: usize = 1048576;
 fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
@@ -456,6 +354,7 @@ fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
     }
     result
 }
+mod batch;
 mod scheduler;
 mod server;
 fn main() {
@@ -490,10 +389,11 @@ fn main() {
     let mut m = Model {
         io: TcpStream::connect("127.0.0.1:18038").unwrap(),
     };
-    let mut seq = Sequence::new(ids, count);
+    let mut batch = vec![Sequence::new(ids, count)];
     loop {
-        let before = seq.ids.len();
-        let done = seq.advance(&mut m);
+        let before = batch[0].ids.len();
+        let done = m.advance_rows(&mut batch)[0];
+        let seq = &batch[0];
         if seq.ids.len() > before {
             println!("{}", seq.ids[before]);
             std::io::stdout().flush().unwrap();
@@ -533,21 +433,5 @@ impl Sequence {
             states,
             history: Vec::new(),
         }
-    }
-
-    fn advance(&mut self, m: &mut Model) -> bool {
-        self.position += 1;
-        let predict = self.position >= self.prompt;
-        let token = m.step(
-            &self.ids[..self.position],
-            &mut self.states,
-            &mut self.history,
-            predict,
-        );
-        if !predict {
-            return false;
-        }
-        self.ids.push(token);
-        token == EOS || token == 248046 || self.ids.len() - self.prompt == self.limit
     }
 }

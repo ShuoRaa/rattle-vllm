@@ -33,6 +33,8 @@ struct Mapping {
 __global__ void mv(const char *w, const float *scale, const float *x,
                    float *out, int cols) {
   int r = blockIdx.x, t = threadIdx.x;
+  x += blockIdx.y * cols;
+  out += blockIdx.y * gridDim.x;
   __shared__ float sums[256];
   float v = 0;
   for (int j = t; j < cols; j += 256) {
@@ -61,6 +63,7 @@ float bf(const char *p) {
   memcpy(&f, &u, 4);
   return f;
 }
+constexpr unsigned Batch = 8;
 int main(int argc, char **argv) {
   require(argc == 3);
   map<string, Mapping> files;
@@ -120,8 +123,8 @@ int main(int argc, char **argv) {
     if (capacity)
       check(cudaMalloc(&d.arena, capacity));
     check(cudaMalloc(&d.staging, 1024ull * 1024 * 1024));
-    check(cudaMalloc(&d.dx, 8192 * 4));
-    check(cudaMalloc(&d.dy, 248320 * 4));
+    check(cudaMalloc(&d.dx, Batch * 8192 * 4));
+    check(cudaMalloc(&d.dy, Batch * 248320 * 4));
     check(cudaMalloc(&d.ds, 1024 * 1024));
   }
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
@@ -140,14 +143,15 @@ int main(int argc, char **argv) {
     auto n = recv(client, h, sizeof(h), MSG_WAITALL);
     if (!n)
       return 0;
-    require(n == sizeof(h) && h[0] && h[0] < 256 && h[1] <= 8192 && h[2] &&
-            h[2] <= 248320);
+    require(n == sizeof(h) && h[0] && h[0] < 256 && h[1] <= Batch * 8192 && h[2] &&
+            h[2] <= Batch * 248320);
     string key(h[0], ' ');
     require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
     auto a = tensors.at(key);
     vector<float> x(h[1]), y(h[2]);
     if (!x.empty()) {
-      require(a.rows == y.size() && a.cols == x.size());
+      unsigned width = h[3] ? h[3] : 1;
+      require(width <= Batch && a.rows * width == y.size() && a.cols * width == x.size());
       require(recv(client, x.data(), x.size() * 4, MSG_WAITALL) ==
               ssize_t(x.size() * 4));
       bool fp = a.type == "F8_E4M3";
@@ -189,14 +193,15 @@ int main(int argc, char **argv) {
                            cudaMemcpyHostToDevice));
         }
         check(cudaMemcpy(d.dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-        mv<<<rows, 256>>>(matrix, scale, d.dx, d.dy, a.cols);
+        mv<<<dim3(rows, width), 256>>>(matrix, scale, d.dx, d.dy, a.cols);
         check(cudaGetLastError());
       }
       for (int rank = 0; rank < parts; rank++) {
         if (tp > 1)
           check(cudaSetDevice(rank));
-        check(cudaMemcpy(y.data() + rank * rows, devices[rank].dy, rows * 4,
-                         cudaMemcpyDeviceToHost));
+        check(cudaMemcpy2D(y.data() + rank * rows, a.rows * sizeof(float),
+                           devices[rank].dy, rows * sizeof(float), rows * sizeof(float),
+                           width, cudaMemcpyDeviceToHost));
       }
     } else {
       size_t start = size_t(h[3]) * a.cols;

@@ -28,45 +28,54 @@ impl Queue {
 }
 struct Job {
     lane: usize,
-    seq: Sequence,
+
     peak: usize,
 }
 pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
     let mut active: Vec<Job> = Vec::new();
+    let mut sequences = Vec::new();
     loop {
         let incoming = std::mem::take(&mut queue.lock().unwrap().pending);
         for (lane, ids, limit) in incoming {
-            active.push(Job {
-                lane,
-                seq: Sequence::new(ids, limit),
-                peak: 0,
-            });
+            sequences.push(Sequence::new(ids, limit));
+            active.push(Job { lane, peak: 0 });
         }
         if active.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
-        // One position per row per round. CUDA projections still run row-wise.
-        let width = active.len();
-        for job in &mut active {
-            job.peak = job.peak.max(width);
-        }
-        let mut i = 0;
-        while i < active.len() {
+        for i in (0..active.len()).rev() {
             let lane = active[i].lane;
-            let cancelled = queue.lock().unwrap().cancelled[lane];
-            let before = active[i].seq.ids.len();
-            let done = cancelled || active[i].seq.advance(model);
-            if active[i].seq.ids.len() > before {
-                queue.lock().unwrap().events[lane].push(active[i].seq.ids[before]);
+            if queue.lock().unwrap().cancelled[lane] {
+                active.remove(i);
+                sequences.remove(i);
+                queue.lock().unwrap().results[lane] = Some((Vec::new(), 0));
             }
-            if done {
-                let job = active.remove(i);
-                let tokens = job.seq.ids[job.seq.prompt..].to_vec();
-                queue.lock().unwrap().results[job.lane] = Some((tokens, job.peak));
-            } else {
-                i += 1;
+        }
+        let mut start = 0;
+        while start < sequences.len() {
+            let end = (start + super::batch::WIDTH).min(sequences.len());
+            let mut before = Vec::new();
+            for i in start..end {
+                before.push(sequences[i].ids.len());
             }
+            let done = model.advance_rows(&mut sequences[start..end]);
+            let mut retained = end - start;
+            for i in (start..end).rev() {
+                let lane = active[i].lane;
+                active[i].peak = active[i].peak.max(end - start);
+                if sequences[i].ids.len() > before[i - start] {
+                    queue.lock().unwrap().events[lane].push(sequences[i].ids[before[i - start]]);
+                }
+                if done[i - start] {
+                    let job = active.remove(i);
+                    let seq = sequences.remove(i);
+                    let tokens = seq.ids[seq.prompt..].to_vec();
+                    queue.lock().unwrap().results[lane] = Some((tokens, job.peak));
+                    retained -= 1;
+                }
+            }
+            start += retained;
         }
     }
 }
