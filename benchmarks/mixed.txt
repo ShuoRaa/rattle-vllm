@@ -1,0 +1,10 @@
+The capital of France is
+中国的首都是
+The capital of Japan is
+The capital of Italy is
+The capital of Germany is
+Write a Python function that takes a list of integers and returns the sum of all even values.
+请用一句话解释为什么天空看起来是蓝色的。
+The capital of Canada is
+A red train leaves the station at noon. A second train leaves an hour later. Both trains travel at the same speed. Which train reaches the next station first?
+The capital of Spain is

@@ -73,3 +73,5 @@ Run `./deploy/package.sh --cuda` from a prepared Linux checkout to build an arch
 The included Dockerfile packages the static CPU executable. From the extracted directory run `docker build -t rattle-stories .` then `docker run --rm --read-only --network host -v "$PWD:/model:ro" rattle-stories` on Linux. The service binds to host loopback. Give the container user read access to both model files. This local deployment has no authentication or TLS.
 
 See the [CPU compiler comparison](benchmarks/README.md) for build times and request latency with Rattle and rustc.
+
+See the [Qwen4 operations guide](docs/qwen4-operations.md) for release checks, local examples, load testing and rollback.
