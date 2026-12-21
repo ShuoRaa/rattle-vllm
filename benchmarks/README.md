@@ -17,3 +17,9 @@ Rust built the release application faster. Optimized Rattle recorded lower media
 ## Independent Rust check
 
 Run `python3 benchmarks/check_reference.py` after building the engine. This compiles [a separate Rust forward pass](reference.rs) with contiguous per-layer history and no Rattle imports. The driver supplies known prompt IDs, decodes generated IDs and compares text and counts against 13 cold CLI runs including page boundaries and the full context. The independent implementation has different cache and tokenizer responsibilities, so its timings are excluded from the compiler comparison.
+
+## Qwen4 FP8 HTTP baseline
+
+[EvalScope results](qwen4-evalscope.json) were collected on the inference host via loopback with two RTX 5090s, two projection ranks and a 3072 MiB dense matrix cache per rank. Run [perf.sh](../qwen4/perf.sh) for the short workload. The server and helper started before the first request. All 24 requests succeeded. As client concurrency rose from 1 to 4, mean latency rose from 1.66 to 6.38 seconds. Serialized execution limits throughput. These tiny samples do not establish tail latency under sustained load.
+
+The last record is a separate boundary test. Its prompt contains 124 copies of ID 220 followed by 760, 6511, 314, 9338, 369. One request generated two tokens in 41.047 s. EvalScope reports full response latency as TTFT for these non-streaming requests. Streaming timing and per-token decode latency are unavailable.
