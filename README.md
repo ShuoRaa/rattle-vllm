@@ -1,5 +1,47 @@
 # rattle-vllm
 
-An independent, experimental LLM inference engine written in [Rattle](https://github.com/anthropics/rattle). The goal is to rebuild the serving stack from first principles, starting with a reproducible CPU baseline. This project is unaffiliated with vLLM and Anthropic.
+A small, independent CPU inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
 
-This is early work. GPU execution, Qwen4 and production compatibility are future goals. See [LICENSE](LICENSE) for Apache-2.0 terms.
+## Run locally
+
+Use x86-64 Linux with AVX2. Follow the [official compiler bootstrap instructions](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source) first. The tested Anthropic Rattle commit is `3237c1496`. The compiler bootstrap can take hours.
+
+```bash
+export RATTLE_DIR=/absolute/path/to/anthropics-rattle/rattle
+(cd "$RATTLE_DIR" && bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std})
+./fetch.sh
+./build.sh
+printf '32\n10 Once upon a time\n' | ./engine
+```
+
+Each line contains a generation limit and an optional prompt. The result contains prompt length including BOS, generated token count, reused token count and the completion. In this example the second request reuses four positions from the first.
+
+```text
+1 32 0 "Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One"
+5 10 4 ", there was a little girl named Lily"
+```
+
+## Local HTTP demo
+
+Start `./engine --serve` and run the following command in another shell.
+
+```bash
+curl -sS --http1.1 http://127.0.0.1:8036/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"stories260K","prompt":"Once upon a time","max_tokens":10}'
+```
+
+The loopback server implements a narrow subset of the OpenAI completions format. It accepts one UTF-8 string prompt, an optional model name and an optional positive integer limit (default 32). Send raw UTF-8 with Content-Length. The parser handles simple string escapes but does not decode Unicode escape sequences. Requests are limited to 8 KiB including headers, prompts to 1024 bytes and model context to 512 positions. Chat, streaming, sampling controls and public deployments are outside this demo.
+
+## Implementation
+
+- [engine.rt](engine.rt) loads the fixed checkpoint layout, executes RMSNorm, grouped-query attention with RoPE, SwiGLU and greedy decoding. Each cache stores per-layer keys and values. A new prompt keeps the exact matching prefix up to its penultimate token and recomputes the last position for logits.
+- [tokenizer.rt](tokenizer.rt) loads the 512-piece vocabulary and performs score-based BPE with byte fallback.
+- [api.rt](api.rt) runs two CPU workers sharing immutable weights. Each request leases the idle KV buffer with the longest matching prefix and returns it after generation. Two buffers bound the KV storage to 1.25 MiB. Each worker processes one complete request at a time.
+- [test_engine.py](test_engine.py) uses the Python standard library for black-box tests. Stop the server first, then run `python3 test_engine.py -v`. Tests cover greedy text, prefix reuse versus fresh processes, context limits and concurrent HTTP requests.
+
+## Limits and provenance
+
+This is an experimental CPU implementation for one checkpoint. It does not yet implement paged allocation, continuous batching, GPU kernels, Qwen4 or full vLLM compatibility. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
+
+The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) are downloaded separately and checked against [pinned checksums](weights.sha256). The checkpoint format and expected greedy output follow [llama2.c](https://github.com/karpathy/llama2.c). No model weights are included. Project source is licensed under [Apache-2.0](LICENSE).

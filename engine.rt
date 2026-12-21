@@ -21,53 +21,59 @@ const GATE: usize = DOWN + N * H * D;
 const FINAL: usize = GATE + N * H * D;
 
 fn word(bytes: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]])
+    u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
 }
 
 fn weights() -> Vec<f32> {
     let bytes = std::fs::read("stories260K.bin").unwrap();
     assert_eq!(bytes.len(), 1056540);
-    let shape = [D, H, N, D/HEAD, KV/HEAD, V, CTX];
-    for i in 0..7 { assert_eq!(word(&bytes, 4*i) as usize, shape[i]); }
+    let shape = [D, H, N, D / HEAD, KV / HEAD, V, CTX];
+    for i in 0..7 {
+        assert_eq!(word(&bytes, 4 * i) as usize, shape[i]);
+    }
     let mut w = Vec::new();
-    for i in 0..FINAL+D {
-        w.push(f32::from_bits(word(&bytes, 28+i*4)));
+    for i in 0..FINAL + D {
+        w.push(f32::from_bits(word(&bytes, 28 + i * 4)));
     }
     w
 }
 
 fn dot(x: &[f32], y: &[f32]) -> f32 {
     let mut sum = 0.0f32;
-    for i in 0..x.len() { sum += x[i] * y[i]; }
+    for i in 0..x.len() {
+        sum += x[i] * y[i];
+    }
     sum
 }
 
 fn project(w: &[f32], at: usize, x: &[f32], rows: usize) -> Vec<f32> {
     let mut y = Vec::new();
     for r in 0..rows {
-        let start = at + r*x.len();
-        y.push(dot(x, &w[start..start+x.len()]));
+        let start = at + r * x.len();
+        y.push(dot(x, &w[start..start + x.len()]));
     }
     y
 }
 
 fn norm(w: &[f32], at: usize, x: &[f32]) -> Vec<f32> {
-    let scale = 1.0f32 / (dot(x,x) / D as f32 + 0.00001).sqrt();
+    let scale = 1.0f32 / (dot(x, x) / D as f32 + 0.00001).sqrt();
     let mut y = Vec::new();
-    for i in 0..D { y.push(x[i] * scale * w[at+i]); }
+    for i in 0..D {
+        y.push(x[i] * scale * w[at + i]);
+    }
     y
 }
 
 fn rotate(row: &mut [f32], pos: usize) {
-    for pair in 0..row.len()/2 {
-        let i = 2*pair;
-        let angle = pos as f64 / 10000.0f64.powf((i%HEAD) as f64 / HEAD as f64);
+    for pair in 0..row.len() / 2 {
+        let i = 2 * pair;
+        let angle = pos as f64 / 10000.0f64.powf((i % HEAD) as f64 / HEAD as f64);
         let c = angle.cos() as f32;
         let s = angle.sin() as f32;
         let a = row[i];
-        let b = row[i+1];
-        row[i] = c*a - s*b;
-        row[i+1] = s*a + c*b;
+        let b = row[i + 1];
+        row[i] = c * a - s * b;
+        row[i + 1] = s * a + c * b;
     }
 }
 
@@ -79,72 +85,160 @@ struct Cache {
 
 impl Cache {
     fn new() -> Self {
-        Self {tokens: Vec::new(), keys: vec![0.0; CTX*N*KV], values: vec![0.0; CTX*N*KV]}
+        Self {
+            tokens: Vec::new(),
+            keys: vec![0.0; CTX * N * KV],
+            values: vec![0.0; CTX * N * KV],
+        }
     }
 
     fn attention(&mut self, layer: usize, pos: usize, w: &[f32], x: &[f32]) -> Vec<f32> {
-        let mut q = project(w,Q+layer*D*D,x,D);
-        let mut k = project(w,K+layer*KV*D,x,KV);
-        let v = project(w,VALUE+layer*KV*D,x,KV);
-        rotate(&mut q,pos);
-        rotate(&mut k,pos);
-        let base = layer*CTX*KV;
-        let dest = base + pos*KV;
-        self.keys[dest..dest+KV].copy_from_slice(&k);
-        self.values[dest..dest+KV].copy_from_slice(&v);
+        let mut q = project(w, Q + layer * D * D, x, D);
+        let mut k = project(w, K + layer * KV * D, x, KV);
+        let v = project(w, VALUE + layer * KV * D, x, KV);
+        rotate(&mut q, pos);
+        rotate(&mut k, pos);
+        let base = layer * CTX * KV;
+        let dest = base + pos * KV;
+        self.keys[dest..dest + KV].copy_from_slice(&k);
+        self.values[dest..dest + KV].copy_from_slice(&v);
         let mut result = vec![0.0f32; D];
-        for h in 0..D/HEAD {
-            let qi = h*HEAD;
-            let ki = base + h/(D/KV)*HEAD;
+        for h in 0..D / HEAD {
+            let qi = h * HEAD;
+            let ki = base + h / (D / KV) * HEAD;
             let mut scores = Vec::new();
             let mut max = f32::NEG_INFINITY;
-            for t in 0..pos+1 {
-                let j = ki + t*KV;
-                let z = dot(&q[qi..qi+HEAD], &self.keys[j..j+HEAD]) / (HEAD as f32).sqrt();
-                if z > max { max = z; }
+            for t in 0..pos + 1 {
+                let j = ki + t * KV;
+                let z = dot(&q[qi..qi + HEAD], &self.keys[j..j + HEAD]) / (HEAD as f32).sqrt();
+                if z > max {
+                    max = z;
+                }
                 scores.push(z);
             }
             let mut sum = 0.0f32;
-            for t in 0..pos+1 {
-                let p = ((scores[t]-max) as f64).exp() as f32;
+            for t in 0..pos + 1 {
+                let p = ((scores[t] - max) as f64).exp() as f32;
                 sum += p;
-                for j in 0..HEAD { result[qi+j] += p*self.values[ki+t*KV+j]; }
+                for j in 0..HEAD {
+                    result[qi + j] += p * self.values[ki + t * KV + j];
+                }
             }
-            for j in 0..HEAD { result[qi+j] /= sum; }
+            for j in 0..HEAD {
+                result[qi + j] /= sum;
+            }
         }
-        project(w,OUT+layer*D*D,&result,D)
+        project(w, OUT + layer * D * D, &result, D)
     }
 
     fn step(&mut self, w: &[f32], token: usize) -> usize {
         let pos = self.tokens.len();
         assert!(pos < CTX && token < V);
-        let mut x = w[token*D..token*D+D].to_vec();
+        let mut x = w[token * D..token * D + D].to_vec();
         for l in 0..N {
-            let a = self.attention(l,pos,w,&norm(w,ATTN+l*D,&x));
-            for i in 0..D { x[i] += a[i]; }
-            let y = norm(w,FF+l*D,&x);
-            let mut u = project(w,UP+l*D*H,&y,H);
-            let g = project(w,GATE+l*D*H,&y,H);
+            let a = self.attention(l, pos, w, &norm(w, ATTN + l * D, &x));
+            for i in 0..D {
+                x[i] += a[i];
+            }
+            let y = norm(w, FF + l * D, &x);
+            let mut u = project(w, UP + l * D * H, &y, H);
+            let g = project(w, GATE + l * D * H, &y, H);
             for i in 0..H {
                 u[i] = (u[i] / (1.0 + (-(u[i] as f64)).exp() as f32)) * g[i];
             }
-            let f = project(w,DOWN+l*D*H,&u,D);
-            for i in 0..D { x[i] += f[i]; }
+            let f = project(w, DOWN + l * D * H, &u, D);
+            for i in 0..D {
+                x[i] += f[i];
+            }
         }
         self.tokens.push(token);
-        let logits = project(w,0,&norm(w,FINAL,&x),V);
+        let logits = project(w, 0, &norm(w, FINAL, &x), V);
         let mut best = 0;
-        for i in 1..V { if logits[i] > logits[best] { best = i; } }
+        for i in 1..V {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
         best
+    }
+}
+
+mod api;
+mod tokenizer;
+use tokenizer::Tokenizer;
+
+struct Completion {
+    text: String,
+    prompt: usize,
+    generated: usize,
+    limit: usize,
+    reused: usize,
+}
+
+impl Cache {
+    fn common(&self, ids: &[usize]) -> usize {
+        // Keep at least one input token to reconstruct the next-token logits.
+        let mut reused = 0;
+        while reused + 1 < ids.len()
+            && reused < self.tokens.len()
+            && self.tokens[reused] == ids[reused]
+        {
+            reused += 1;
+        }
+        reused
+    }
+
+    fn generate_ids(
+        &mut self,
+        w: &[f32],
+        tok: &Tokenizer,
+        ids: &[usize],
+        limit: usize,
+    ) -> Option<Completion> {
+        if limit == 0 || limit > CTX || ids.len() + limit - 1 > CTX {
+            return None;
+        }
+        let reused = self.common(ids);
+        self.tokens.truncate(reused);
+        let mut next = 1;
+        for &id in &ids[reused..] {
+            next = self.step(w, id);
+        }
+        let mut output = Vec::new();
+        while output.len() < limit && next != 1 && next != 2 {
+            output.push(next);
+            if output.len() < limit {
+                next = self.step(w, next);
+            }
+        }
+        Some(Completion {
+            text: tok.decode(&output, ids.len() == 1),
+            prompt: ids.len(),
+            generated: output.len(),
+            reused,
+            limit,
+        })
     }
 }
 
 fn main() {
     let w = weights();
+    let tok = Tokenizer::load();
+    if std::env::args().nth(1).as_deref() == Some("--serve") {
+        return api::serve(w, tok);
+    }
     let mut cache = Cache::new();
-    let mut token = 1;
-    for _ in 0..32 {
-        token = cache.step(&w,token);
-        println!("{token}");
+    for line in io::stdin().lines() {
+        let line = line.unwrap();
+        let (count, prompt) = line.split_once(' ').unwrap_or((&line, ""));
+        let n = count.parse::<usize>().unwrap_or(0);
+        if prompt.len() > 1024 {
+            println!("error");
+        } else if let Some(c) = cache.generate_ids(&w, &tok, &tok.encode(prompt), n) {
+            println!("{} {} {} {:?}", c.prompt, c.generated, c.reused, c.text);
+        } else {
+            println!("error");
+        }
+        io::stdout().flush().unwrap();
     }
 }
