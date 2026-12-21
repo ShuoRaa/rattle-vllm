@@ -13,3 +13,7 @@ The [raw three-way run](epyc.json) used AMD EPYC 9355 core 0 for inference. The 
 | Same prompt, 255 cached tokens | 0.410 | 0.227 | 0.252 |
 
 Rust built the release application faster. Optimized Rattle recorded lower median request times here. Sub-millisecond measurements include pipe I/O and scheduling noise. The launch metric includes checkpoint loading. These measurements do not establish a general language speed advantage or characterize GPU workloads, Qwen4, concurrent serving or vLLM. Both Rattle configurations use `--unproved`.
+
+## Independent Rust check
+
+Run `python3 benchmarks/check_reference.py` after building the engine. This compiles [a separate Rust forward pass](reference.rs) with contiguous per-layer history and no Rattle imports. The driver supplies known prompt IDs, decodes generated IDs and compares text and counts against 13 cold CLI runs including page boundaries and the full context. The independent implementation has different cache and tokenizer responsibilities, so its timings are excluded from the compiler comparison.
