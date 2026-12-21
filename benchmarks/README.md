@@ -26,12 +26,29 @@ The last record is a separate boundary test. Its prompt contains 124 copies of I
 
 ## Official vLLM comparison
 
-The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf2427521d543e4d41f4cc445db546) was resolved from upstream main on 2026-12-21. The baseline helper checks the local image revision against [vllm.sha](vllm.sha) and runs the immutable image ID. Set `VLLM_IMAGE` to the matching image, then run `benchmarks/vllm-baseline.sh --check`. With Rattle stopped and `MODEL` set to the same snapshot, start `benchmarks/vllm-baseline.sh` and run `PORT=18040 qwen4/perf.sh` on the same host. Run Rattle separately with port 18039. Both use greedy token IDs. Record admission failures and any explicit MAX_MODEL_LEN override. Neither of the available local images matched this commit. No official performance result has been recorded yet.
+The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf2427521d543e4d41f4cc445db546) was resolved from upstream main on 2026-12-21. The baseline helper checks the local image revision against [vllm.sha](vllm.sha) and runs the immutable image ID. Set `VLLM_IMAGE` to the matching image, then run `benchmarks/vllm-baseline.sh --check`. With Rattle stopped and `MODEL` set to the same snapshot, start `benchmarks/vllm-baseline.sh` and run `PORT=18040 qwen4/perf.sh` on the same host. Run Rattle separately with port 18039. Both use greedy token IDs. Record admission failures and any explicit MAX_MODEL_LEN override. Neither of the available local images matched this commit. The following comparison used the pinned official wheel instead.
+
+Run `MODEL=/path/to/checkpoint benchmarks/vllm-wheel.sh --check` to verify the SHA-256 of the [upstream wheel](https://wheels.vllm.ai/5a02ff785caf2427521d543e4d41f4cc445db546/vllm-0.36.0rc1.dev474%2Bg5a02ff785-cp311-abi3-manylinux_2_28_x86_64.whl), imported module path and embedded revision. Omit `--check` to serve. The script requires uv and a local Python 3.14 container with PyTorch 2.14.0+cu132. The default image ID identifies the dependency environment used for this test. Set `VLLM_RUNTIME` to supply another compatible environment. The installed vLLM in that image was shadowed by the read-only wheel directory. The measured version was `0.36.0rc1.dev474+g5a02ff785`. FlashInfer 0.7.7 ignored incompatible cached kernels from 0.7.6. Official settings included TP2, eager execution, automatic context sizing and CPU Engram offload.
+
+Both servers ran separately on GPUs 0 and 1 with the same Qwen4-35B-A3B-FP8 snapshot. Rattle used four slots and a 1 GiB KV pool per rank. The engines have different memory budgets and execution paths. Timings exclude startup. Run the streaming commands below in order. For the final row run `python3 benchmarks/long_prompt.py --port 18040` or use 18039 for Rattle. Both sparse tests used warmed servers with no concurrent requests. The upstream prefix hit counter was zero.
+
+| Workload | Rattle 75f057d | Official 5a02ff785 |
+|---|---:|---:|
+| 5 in / 2 out, concurrency 1, output tokens/s | 3.49 | 8.33 |
+| Same, concurrency 2 | 4.49 | 16.58 |
+| Same, concurrency 4 | 4.20 | 23.11 |
+| 1,024 in / 128 out, first token | 61.497 s | 0.065 s |
+| 1,024 in / 128 out, total | 76.657 s | 5.885 s |
+| 2,055 in / 2 out, buffered total | 138.989 s | 0.188 s |
+
+The [Rattle](paged-short.json) and [official](official-short.json) short runs each completed 24 requests. Grouping EvalScope responses by prompt ID, both produced the same text for 16 of 24 cases. For 6124 and 14898 the official engine used a period instead of a comma in one and two responses respectively. For 9564 Rattle returned underscores six times. Upstream returned underscores once and “ Berlin.” five times. The variations remain unresolved.
+
+The [Rattle](paged-1k.json) and [official](official-1k.json) 128-token continuations had identical UTF-8 SHA-256 `759a5327d529496106b14c8f926d49f1ff416e1d874309917abf017656f4b7f8`. Both [Rattle](sparse-idle.json) and [official](sparse-official.json) sparse requests returned “ Paris.”. Each long case ran once per engine. These synthetic checks do not establish numerical equivalence or production capacity.
 
 | Upstream component under vllm/ | Local coverage | Next acceptance check |
 |---|---|---|
-| v1/engine/core.py and v1/core/sched/scheduler.py | Stories scheduling, separate Qwen4 execution | Admit short requests during Qwen4 prefill |
-| v1/core/kv_cache_manager.py | CPU Stories pages, contiguous Qwen4 history | Verify device page reuse under pressure |
+| v1/engine/core.py and v1/core/sched/scheduler.py | Stories scheduling, separate Qwen4 execution | Reduce long-request slowdown under sustained traffic |
+| v1/core/kv_cache_manager.py | CPU Stories pages, GPU Qwen4 pages | Exercise simultaneous long prompts |
 | v1/worker/gpu/model_runner.py | Batched Stories kernel, Qwen4 matrix calls | Compare batched logits with cold runs |
 | models/qwen4_exp/nvidia/model.py and common/qsa_indexer.py | FP8 text model and block selection | Compare real long-context token outputs |
 | distributed/parallel_state.py | Local projection row splits | Verify collectives and recovery |

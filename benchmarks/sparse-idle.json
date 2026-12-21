@@ -1,0 +1,20 @@
+{
+  "elapsed_seconds": 138.9885148331523,
+  "result": {
+    "id": "cmpl-0-940",
+    "object": "text_completion",
+    "model": "Qwen4-35B-A3B-FP8",
+    "choices": [
+      {
+        "index": 0,
+        "text": " Paris.",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 2055,
+      "completion_tokens": 2,
+      "total_tokens": 2057
+    }
+  }
+}

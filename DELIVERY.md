@@ -43,6 +43,6 @@ For the tested snapshot the continuation is “ Paris.”. Stop with `./service.
 | Scheduling | Mixed prefill and decode, grouped expert calls, 100 concurrent-client requests | Sustained mixed-length load, backpressure and preemption |
 | Memory | Bounded GPU weight caches and Qwen4 KV pages with admission control | CPU recurrent state, capacity validation on varied long inputs |
 | Recovery | Helper termination, automatic restart and successful generation | Hung worker recovery, in-flight cancellation and failure injection under load |
-| Performance | [On-host EvalScope and compiler measurements](benchmarks/README.md) | Matched upstream and SGLang workloads, long-context quality and capacity |
+| Performance | [On-host EvalScope and compiler measurements](benchmarks/README.md) | Close the measured upstream gap, validate long-context quality and capacity |
 
 The checkpoint's advertised maximum context is a validation bound. Do not size deployments from that number. The 1K input check took over a minute to produce its first token. Benchmark on representative traffic before setting a service objective.
