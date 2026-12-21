@@ -8,7 +8,7 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 export QWEN_TP="${QWEN_TP:-2}"
 export QWEN_CACHE_MIB="${QWEN_CACHE_MIB:-3072}"
 export QWEN_EXPERT_MIB="${QWEN_EXPERT_MIB:-16384}"
-test -r "$MODEL/config.json" && test -s tensors.idx && test -s vocab.bin || exit 1
+test -r "$MODEL/config.json" && test -s tensors.idx && test -s vocab.bin && test -s classes.bin && test -s merges.bin || exit 1
 state=$(mktemp -d)
 cleanup() {
     trap - EXIT TERM INT

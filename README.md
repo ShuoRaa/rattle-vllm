@@ -2,7 +2,7 @@
 
 A small, independent inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
 
-A separate [Qwen4 FP8 token-ID experiment](qwen4/README.md) supports a local token-ID completions endpoint, single- or multi-GPU projections and an EvalScope workload. The instructions below cover Stories260K.
+A separate [Qwen4 FP8 rattlevllm engine](qwen4/README.md) supports local streaming text and token-ID completions, single- or multi-GPU projections and an EvalScope workload. The instructions below cover Stories260K.
 
 ## Run locally
 

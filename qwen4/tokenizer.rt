@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Byte BPE using offline export of the checkpoint's ordered merge rules.
+use std::collections::BinaryHeap;
+
+pub(super) struct Tokenizer {
+    classes: Vec<u8>,
+    bytes: Vec<usize>,
+    rules: Vec<(usize, usize, usize)>,
+}
+impl Tokenizer {
+    pub(super) fn load() -> Self {
+        let classes = std::fs::read("classes.bin").unwrap();
+        assert_eq!(classes.len(), 0x110000);
+        let raw = std::fs::read("merges.bin").unwrap();
+        let read =
+            |i: usize| u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
+        let mut bytes = Vec::new();
+        for i in 0..256 {
+            bytes.push(read(4 * i));
+        }
+        let mut rules = Vec::new();
+        let mut i = 1024;
+        while i < raw.len() {
+            rules.push(((read(i) << 32) | read(i + 4), read(i + 8), read(i + 12)));
+            i += 16;
+        }
+        Self {
+            classes,
+            bytes,
+            rules,
+        }
+    }
+
+    fn rule(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        let key = (a << 32) | b;
+        let mut lo = 0;
+        let mut hi = self.rules.len();
+        while lo < hi {
+            let m = (lo + hi) / 2;
+            let (pair, rank, id) = self.rules[m];
+            if key == pair {
+                return Some((rank, id));
+            }
+            if key < pair {
+                hi = m;
+            } else {
+                lo = m + 1;
+            }
+        }
+        None
+    }
+
+    fn piece(&self, part: &[u8], out: &mut Vec<usize>) {
+        let n = part.len();
+        if n == 1 {
+            out.push(self.bytes[part[0] as usize]);
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut prev = Vec::new();
+        let mut next = Vec::new();
+        for i in 0..n {
+            ids.push(self.bytes[part[i] as usize]);
+            prev.push(if i == 0 { n } else { i - 1 });
+            next.push(i + 1);
+        }
+        // Invert the packed rank and byte offset for leftmost-first minimum.
+        let mut heap = BinaryHeap::new();
+        for i in 0..n - 1 {
+            if let Some((rank, _)) = self.rule(ids[i], ids[i + 1]) {
+                heap.push(!((rank << 32) | i));
+            }
+        }
+        while let Some(entry) = heap.pop() {
+            let i = (!entry) & 0xffffffff;
+            let j = next[i];
+            if j == n {
+                continue;
+            }
+            let Some((rank, id)) = self.rule(ids[i], ids[j]) else {
+                continue;
+            };
+            if rank != (!entry) >> 32 {
+                continue;
+            }
+            ids[i] = id;
+            next[i] = next[j];
+            next[j] = n;
+            if next[i] != n {
+                prev[next[i]] = i;
+            }
+            for k in [prev[i], i] {
+                if k < n && next[k] < n {
+                    if let Some((r, _)) = self.rule(ids[k], ids[next[k]]) {
+                        heap.push(!((r << 32) | k));
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            out.push(ids[i]);
+            i = next[i];
+        }
+    }
+
+    pub(super) fn encode(&self, text: &str) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        let mut classes = Vec::new();
+        for (at, c) in text.char_indices() {
+            offsets.push(at);
+            classes.push(self.classes[c as usize]);
+        }
+        offsets.push(text.len());
+        let n = classes.len();
+        let mut i = 0;
+        let mut result = Vec::new();
+        while i < n {
+            let a = i;
+            let first = classes[i];
+            let suffix = &text[offsets[i]..];
+            if suffix.starts_with('\'') {
+                for ending in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+                    if suffix
+                        .as_bytes()
+                        .get(..ending.len())
+                        .map(|s| s.eq_ignore_ascii_case(ending.as_bytes()))
+                        .unwrap_or(false)
+                    {
+                        i += ending.len();
+                        break;
+                    }
+                }
+            }
+            if i == a {
+                let prefix = first != 1
+                    && first != 3
+                    && first != 5
+                    && i + 1 < n
+                    && (classes[i + 1] == 1 || classes[i + 1] == 2);
+                if first == 1 || first == 2 || prefix {
+                    i += 1;
+                    while i < n && (classes[i] == 1 || classes[i] == 2) {
+                        i += 1;
+                    }
+                } else if first == 3 {
+                    i += 1;
+                } else if first == 0
+                    || (suffix.starts_with(' ') && i + 1 < n && classes[i + 1] == 0)
+                {
+                    i += 1;
+                    while i < n && classes[i] == 0 {
+                        i += 1;
+                    }
+                    while i < n && classes[i] == 5 {
+                        i += 1;
+                    }
+                } else {
+                    let mut newline = 0;
+                    while i < n && classes[i] >= 4 {
+                        if classes[i] == 5 {
+                            newline = i + 1;
+                        }
+                        i += 1;
+                    }
+                    if newline > 0 {
+                        i = newline;
+                    } else if i < n && i > a + 1 {
+                        i -= 1;
+                    }
+                }
+            }
+            self.piece(&text.as_bytes()[offsets[a]..offsets[i]], &mut result);
+        }
+        result
+    }
+}

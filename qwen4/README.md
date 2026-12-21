@@ -1,6 +1,6 @@
 # Qwen4 FP8 text reference
 
-This standalone experiment supports token IDs from the [Qwen4-35B-A3B-FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8). Use a trusted local snapshot with the original 128 PLE shards, 128×128 expert scales and tiktoken.model. The tensor index is tied to the snapshot. Rebuild it if any file changes.
+This standalone experiment supports ordinary text and token IDs from the [Qwen4-35B-A3B-FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8). Use a trusted local snapshot with the original 128 PLE shards, 128×128 expert scales and tiktoken.model. The tensor index is tied to the snapshot. Rebuild it if any file changes.
 
 With the same Rattle prerequisites as the root project, CUDA 13 and an RTX 5090, run from this folder:
 
@@ -17,13 +17,13 @@ Rattle evaluates all 40 text layers, including four residual streams, n-gram emb
 
 The implementation follows the model configuration and equations in the Apache-2.0 [Transformers Qwen4 implementation](https://github.com/huggingface/transformers/tree/main/src/transformers/models/qwen4_exp). It hardcodes the observed PLE parameters. Activations use FP32. The context check uses the checkpoint limit of 1,048,576 evaluated positions. The indexer pools four keys per block and selects up to 512 blocks plus the unfinished tail. Run `./qwen --test-index` for a synthetic 2,055-position selection check. A 129-token real prompt returned the expected next token on RTX 5090. Longer inputs, including full context, have not been validated end to end. The CPU retains attention history, and compute time and host memory grow with sequence length. Multimodal input, chat formatting and speculative decoding are unsupported. The three factual completions are smoke checks only. Logit parity and production reliability remain unverified.
 
-The helper reserves 6144 MiB for frequently used BF16 matrices and 1 GiB of staging space in addition to runtime overhead. Set `QWEN_CACHE_MIB=0` before starting the helper to stream all matrices. FP8 expert weights are streamed on demand. On one RTX 5090, two runs of `./qwen 3 760 6511 314 9338 369` took 3.002 and 3.663 seconds with caching disabled and 2.179 and 2.191 seconds with caching enabled. Each run started with a fresh helper, measured after readiness, and produced IDs 11751, 13, 561. These short runs include cache population and do not measure steady-state throughput.
+The helper reserves 6144 MiB for frequently used BF16 matrices and 1 GiB of staging space in addition to runtime overhead. Set `QWEN_CACHE_MIB=0` before starting the helper to stream all matrices. FP8 expert weights are streamed unless the expert arena is enabled. On one RTX 5090, two runs of `./qwen 3 760 6511 314 9338 369` took 3.002 and 3.663 seconds with caching disabled and 2.179 and 2.191 seconds with caching enabled. Each run started with a fresh helper, measured after readiness, and produced IDs 11751, 13, 561. These short runs include cache population and do not measure steady-state throughput.
 
 For local row parallelism, set `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072` before the test or helper command. Cache limits apply per device. Large projections split across devices where each shard contains whole 128-row tiles. Small projections stay on the first device. Each rank receives the same activation, and the host gathers disjoint output rows in order. This single-process implementation uses no NCCL. The three smoke prompts passed with two RTX 5090s. Four-way partitioning is experimental and unverified. No speedup is assumed.
 
 ## Local EvalScope test
 
-Run `python3 vocab.py "$MODEL"` once to prepare byte decoding. Start `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072 ./matrix "$MODEL" tensors.idx`, wait for readiness and run `./qwen --serve` in another terminal. The helper stays connected across requests. The endpoint accepts greedy token-ID completions. Set `stream: true` for server-sent events. The final event includes usage and the finish reason, followed by `[DONE]`. A failed token write marks the sequence for cancellation at a scheduling boundary. Disconnects during prefill are only detected when a write is attempted.
+Run `python3 vocab.py "$MODEL"` to export byte decoding, merge rules and Unicode classes. This requires the matching tokenizer-compat/tokenizer.json. Repeat this step when upgrading from an older package. Start `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072 ./matrix "$MODEL" tensors.idx`, wait for readiness and run `./qwen --serve` in another terminal. The helper stays connected across requests. The endpoint accepts greedy string or token-ID completions. Set `stream: true` for server-sent events. The final event includes usage and the finish reason, followed by `[DONE]`. A failed token write marks the sequence for cancellation at a scheduling boundary. Disconnects during prefill are only detected when a write is attempted.
 
 ```sh
 curl -sS http://127.0.0.1:18039/v1/completions \
@@ -45,3 +45,15 @@ Set `QWEN_EXPERT_MIB` before launching the matrix worker to retain routed FP8 we
 After preparing `tensors.idx` and `vocab.bin`, run `MODEL=/path/to/Qwen4-35B-A3B-FP8 ./serve.sh --slots 4 --port 18039`. The script defaults to GPUs 0 and 1 and the two-rank cache settings above. It starts the worker, waits for readiness and runs the Rattle-compiled `rattlevllm serve`. The old `qwen` command is a symlink. Termination stops both processes. A child exit stops the other process and returns failure to the caller. Use a process manager for restarts.
 
 Check `GET /health`, `GET /v1/models` and `GET /metrics` on the loopback port. Health confirms the HTTP listener responds. All endpoints share socket workers, so requests can queue at full occupancy. Monitor both process health and real generation. Metrics count scheduler completions and aborts, independently of successful socket delivery.
+
+### Plain text
+
+Run `./rattlevllm tokenize 'The capital of France is'` from the prepared model directory. For HTTP use a single string in `prompt`. The runtime performs Unicode splitting and ranked byte-pair merges in Rattle. It treats special-token spellings as ordinary text. No chat template is applied.
+
+```sh
+curl -sS http://127.0.0.1:18039/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"The capital of France is","max_tokens":2,"stream":true}'
+```
+
+The optional `python3 test_tokenizer.py "$MODEL"` check uses the Python tokenizers package as a reference. It compares 312 ordinary-text examples. Unicode classification follows the Python Unicode database used at export, so unseen inputs can still differ. Run `python3 test_text.py` against an idle server for UTF-8, escaped Unicode, ID and metrics checks.

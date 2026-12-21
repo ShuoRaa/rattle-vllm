@@ -355,15 +355,25 @@ fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
     result
 }
 mod batch;
+mod json;
 mod scheduler;
 mod server;
+mod tokenizer;
 fn main() {
     let mut args = std::env::args().skip(1);
     let first = args.next().unwrap_or_else(|| String::from("--help"));
     if first == "--help" || first == "-h" {
         println!("rattlevllm serve [--slots N] [--port PORT]");
         println!("rattlevllm COUNT TOKEN_ID...   (greedy Qwen4 FP8)");
+        println!("rattlevllm tokenize TEXT...");
         println!("rattlevllm --test-index");
+        return;
+    }
+    if first == "tokenize" {
+        let tok = tokenizer::Tokenizer::load();
+        for text in args {
+            println!("{:?}", tok.encode(&text));
+        }
         return;
     }
     if first == "--serve" || first == "serve" {

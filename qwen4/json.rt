@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+fn hex4(s: &mut &str) -> Option<u32> {
+    let digits = s.get(..4)?;
+    let mut v = 0;
+    for c in digits.chars() {
+        v = v * 16 + c.to_digit(16)?;
+    }
+    *s = &s[4..];
+    Some(v)
+}
+pub(super) fn string(s: &mut &str) -> Option<String> {
+    *s = s.strip_prefix('"')?;
+    let mut text = String::new();
+    loop {
+        let ch = s.chars().next()?;
+        *s = &s[ch.len_utf8()..];
+        match ch {
+            '"' => return Some(text),
+            '\\' => {
+                let esc = s.chars().next()?;
+                *s = &s[esc.len_utf8()..];
+                text.push(match esc {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    '"' | '\\' | '/' => esc,
+                    'u' => {
+                        let mut n = hex4(s)?;
+                        if n >= 0xd800 && n <= 0xdbff {
+                            *s = s.strip_prefix("\\u")?;
+                            let low = hex4(s)?;
+                            if low < 0xdc00 || low > 0xdfff {
+                                return None;
+                            }
+                            n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
+                        }
+                        char::from_u32(n)?
+                    }
+                    _ => return None,
+                });
+            }
+            c if c < ' ' => return None,
+            c => text.push(c),
+        }
+    }
+}

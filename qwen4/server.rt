@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Local token-ID completions for inference benchmarking.
 use super::scheduler::Queue;
+use super::tokenizer::Tokenizer;
 use super::{Model, MAX_POSITIONS};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
 
-fn parse(body: &str) -> Option<(Vec<usize>, usize, bool)> {
+fn parse(body: &str, tokenizer: Option<&Tokenizer>) -> Option<(Vec<usize>, usize, bool)> {
     let mut s = body.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut streaming = None;
     let mut prompt = None;
@@ -16,17 +17,25 @@ fn parse(body: &str) -> Option<(Vec<usize>, usize, bool)> {
         let (name, rest) = s.split_once(':')?;
         s = rest.trim_start();
         if name.trim() == "\"prompt\"" && prompt.is_none() {
-            let (tokens, tail) = s.strip_prefix('[')?.split_once(']')?;
-            let mut ids = Vec::new();
-            for token in tokens.split(',') {
-                let id = token.trim().parse::<usize>().ok()?;
-                if id >= 248320 || ids.len() >= MAX_POSITIONS {
+            if s.starts_with('"') {
+                let value = super::json::string(&mut s)?;
+                if value.is_empty() {
                     return None;
                 }
-                ids.push(id);
+                prompt = Some(tokenizer?.encode(&value));
+            } else {
+                let (tokens, tail) = s.strip_prefix('[')?.split_once(']')?;
+                let mut ids = Vec::new();
+                for token in tokens.split(',') {
+                    let id = token.trim().parse::<usize>().ok()?;
+                    if id >= 248320 || ids.len() >= MAX_POSITIONS {
+                        return None;
+                    }
+                    ids.push(id);
+                }
+                prompt = Some(ids);
+                s = tail;
             }
-            prompt = Some(ids);
-            s = tail;
         } else if name.trim() == "\"stream_options\"" {
             let (options, tail) = s.strip_prefix('{')?.split_once('}')?;
             let (k, v) = options.split_once(':')?;
@@ -69,7 +78,7 @@ enum Request {
     Models,
     Generate(Vec<usize>, usize, bool),
 }
-fn request(stream: &mut TcpStream) -> Option<Request> {
+fn request(stream: &mut TcpStream, tokenizer: &Tokenizer) -> Option<Request> {
     let mut buf = [0u8; 8192];
     let mut used = 0;
     let end = loop {
@@ -113,7 +122,7 @@ fn request(stream: &mut TcpStream) -> Option<Request> {
     let mut data = vec![0u8; n];
     data[..used - end].copy_from_slice(&buf[end..used]);
     stream.read_exact(&mut data[used - end..]).ok()?;
-    let (ids, n, stream) = parse(std::str::from_utf8(&data).ok()?)?;
+    let (ids, n, stream) = parse(std::str::from_utf8(&data).ok()?, Some(tokenizer))?;
     Some(Request::Generate(ids, n, stream))
 }
 
@@ -168,16 +177,24 @@ pub(super) fn run() {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     let queue = Mutex::new(Queue::new(slots));
     let shared = &queue;
+    let tokenizer = Tokenizer::load();
+    let encoder = &tokenizer;
     let pieces = &vocab;
     std::thread::scope(|scope| {
         for lane in 0..slots {
             let socket = listener.try_clone().unwrap();
-            scope.spawn(move || worker(socket, pieces, shared, lane));
+            scope.spawn(move || worker(socket, pieces, shared, lane, encoder));
         }
         super::scheduler::run(&mut model, shared);
     });
 }
-fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: usize) {
+fn worker(
+    listener: TcpListener,
+    vocab: &[Vec<u8>],
+    queue: &Mutex<Queue>,
+    lane: usize,
+    tokenizer: &Tokenizer,
+) {
     let mut serial = 0usize;
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -186,7 +203,7 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
         let timeout = Some(Duration::from_secs(15));
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
-        let job = match request(&mut stream) {
+        let job = match request(&mut stream, tokenizer) {
             Some(Request::Generate(ids, n, streaming)) => Some((ids, n, streaming)),
             None => None,
             Some(other) => {
@@ -274,7 +291,7 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
         } else {
             (
                 "400 Bad Request",
-                String::from(r#"{"error":{"message":"Expected token-ID completion"}}"#),
+                String::from(r#"{"error":{"message":"Expected text or token-ID completion"}}"#),
             )
         };
         let _=write!(stream,"HTTP/1.1 {status}\r\nX-Rattle-Peak-Batch: {peak}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -282,10 +299,10 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
 }
 
 pub(super) fn check_requests() {
-    assert!(parse(r#"{"prompt":[1,2],"max_tokens":1048576}"#).is_none());
-    assert!(parse(r#"{"prompt":[1],"max_tokens":1048576}"#).is_some());
-    assert!(parse(r#"{"prompt":[]}"#).is_none());
-    assert!(parse(r#"{"prompt":[248320]}"#).is_none());
-    assert!(parse(r#"{"prompt":[1],"stream":true}"#).is_some());
-    assert!(parse(r#"{"prompt":[1],"max_tokens":0}"#).is_none());
+    assert!(parse(r#"{"prompt":[1,2],"max_tokens":1048576}"#, None).is_none());
+    assert!(parse(r#"{"prompt":[1],"max_tokens":1048576}"#, None).is_some());
+    assert!(parse(r#"{"prompt":[]}"#, None).is_none());
+    assert!(parse(r#"{"prompt":[248320]}"#, None).is_none());
+    assert!(parse(r#"{"prompt":[1],"stream":true}"#, None).is_some());
+    assert!(parse(r#"{"prompt":[1],"max_tokens":0}"#, None).is_none());
 }
