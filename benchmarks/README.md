@@ -70,3 +70,19 @@ All twelve runs produced 11751, 13, 561. Each run starts a fresh instance of the
 Run `STREAM=1 bash qwen4/perf.sh` followed by `bash benchmarks/long-eval.sh` with the EvalScope interpreter in `PYTHON`. Select port 18039 for Rattle or 18040 for the isolated upstream process. The long input contains 1,019 copies of token 220 followed by the five-token France prompt. This synthetic input exercises attention length and says little about retrieval quality.
 
 On two RTX 5090s, the [paged run](paged-1k.json) took 76.6565 s with 61.497 s to first token, compared with 92.1094 s and 72.265 s in the [earlier run](qwen4-1k.json). Both generated 128 tokens. The change includes caching immutable vector weights and moving full attention to a GPU page pool. Each result is one request. The [short run](paged-short.json) completed 24 requests. At concurrency four it measured 4.20 output tokens/s, down from 4.46 in the earlier run.
+
+### Timed mixed-load validation
+
+Launch `serve.sh` from the Qwen4 directory with `MODEL` exported and four slots. For process monitoring record its PID with `echo $! >supervisor.pid` immediately after starting it in the background. In that directory run the following on the same host.
+
+```bash
+python3 ../benchmarks/long_prompt.py >sparse.json &
+sparse=$!
+python3 ../benchmarks/soak.py --seconds 1800 --clients 8 --monitor samples.jsonl >timed.json
+wait "$sparse"
+curl -fsS http://127.0.0.1:18039/metrics
+```
+
+The [timed run](endurance.json) completed 3,372 two-token requests in 1,803.47 seconds. Eight clients alternated buffered and streaming calls using eight country prompts. Every result matched that prompt's initial serial response for text, usage and finish reason. This checks consistency only. The separate [2,055-token sparse request](sparse-paged.json) overlapped setup and the first part of the timed workload. It returned “ Paris.” after 711.86 seconds and is excluded from the short latency distribution. Short request P50/P95/P99 were 4.08/6.35/7.98 seconds. No timed request failed.
+
+All 179 [samples](paged-telemetry.jsonl) reported 22,022 MiB used on each GPU. Worker RSS ranged from 19,264,168 to 19,557,244 KiB and server RSS from 85,524 to 307,028 KiB. These are process resident sizes including mapped files. After drain the scheduler reported zero active, pending, used and reserved pages and a lifetime peak of 132 pages. Two intentional admission failures from the earlier boundary test remained in the cumulative counter. The measurement covers one local half-hour run with a single long request. Multi-hour stability, diverse long prompts and distributed failures still need separate tests.

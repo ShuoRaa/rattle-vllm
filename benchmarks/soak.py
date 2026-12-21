@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import statistics
+import subprocess
+import threading
 import time
 from urllib.request import urlopen
 
@@ -13,7 +15,11 @@ parser.add_argument("--clients", type=int, default=8)
 parser.add_argument("--port", type=int, default=18039)
 parser.add_argument("--prompts", type=Path, help="UTF-8 file, one prompt per nonempty line")
 parser.add_argument("--output-tokens", type=int, default=2)
+parser.add_argument("--seconds", type=int, help="keep all clients busy for this duration instead of a request count")
+parser.add_argument("--monitor", type=Path, help="write local GPU and supervised child RSS samples to JSONL")
 args = parser.parse_args()
+if args.seconds is not None and args.seconds <= 0:
+    parser.error("duration must be positive")
 if min(args.requests, args.clients, args.output_tokens) < 1:
     parser.error("all workload dimensions must be positive")
 prompts = [f"The capital of {country} is" for country in
@@ -49,17 +55,58 @@ def trial(i):
     start = time.monotonic()
     index = i % len(prompts)
     try:
-        reply = request(prompts[index], bool(i % 2))
+        reply = request(prompts[index], bool((i + i//len(prompts)) % 2))
         if reply != reference[index]:
             raise ValueError("cold output mismatch")
         return time.monotonic()-start, reply[2]["completion_tokens"], None
     except Exception as error:
         return time.monotonic()-start, 0, type(error).__name__
 
+def sample():
+    gpu = subprocess.check_output([
+        "nvidia-smi", "-i", "0,1", "--query-gpu=memory.used",
+        "--format=csv,noheader,nounits"], text=True, timeout=10)
+    rss = {}
+    for pid in children:
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        rss[pid] = int(next(line for line in lines if line.startswith("VmRSS:")).split()[1])
+    return dict(seconds=round(time.monotonic()-start, 3),
+                gpu_mib=list(map(int, gpu.split())), rss_kib=rss)
+
+def monitor():
+    with args.monitor.open("x") as out:
+        while True:
+            print(json.dumps(sample()), file=out, flush=True)
+            if stop.wait(10):
+                print(json.dumps(sample()), file=out, flush=True)
+                return
+
+def worker(index):
+    rows = []
+    while time.monotonic()-start < args.seconds:
+        rows.append(trial(index))
+        index += args.clients
+    return rows
+
+if args.monitor:
+    supervisor = int(Path("supervisor.pid").read_text())
+    children = Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split()
+    if len(children) != 2 or args.monitor.exists():
+        parser.error("run from the supervised server directory with a new sample filename")
+stop = threading.Event()
 start = time.monotonic()
-with ThreadPoolExecutor(args.clients) as pool:
-    rows = list(pool.map(trial, range(args.requests)))
-elapsed = time.monotonic()-start
+with ThreadPoolExecutor(args.clients+1) as pool:
+    monitoring = pool.submit(monitor) if args.monitor else None
+    try:
+        if args.seconds:
+            rows = [row for group in pool.map(worker, range(args.clients)) for row in group]
+        else:
+            rows = list(pool.map(trial, range(args.requests)))
+        elapsed = time.monotonic()-start
+    finally:
+        stop.set()
+    if monitoring:
+        monitoring.result()
 times = sorted(row[0] for row in rows)
 failures = {i: row[2] for i,row in enumerate(rows) if row[2]}
 print(json.dumps(dict(requests=len(rows), clients=args.clients, failures=failures,
