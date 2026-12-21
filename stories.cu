@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Single-client, single-sequence CUDA reference backend for Stories260K.
+// Single-client, batched CUDA reference backend for Stories260K.
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstdlib>
@@ -35,9 +35,20 @@ __device__ void rotate(float *x, int i, int pos) {
   x[i] = c * a - s * b;
   x[i + 1] = s * a + c * b;
 }
+constexpr int Slots = 32, Stride = N * C * KV;
+struct Row {
+  unsigned slot, source, pos, token;
+};
+struct Batch {
+  Row rows[Slots];
+};
 // One block owns a sequence, so barriers cover all layer dependencies.
-__global__ void forward(const float *w, float *keys, float *values, int token,
-                        int pos, int *out) {
+__global__ void forward(const float *w, float *keys, float *values, Batch batch,
+                        int *out) {
+  Row row = batch.rows[blockIdx.x];
+  int token = row.token, pos = row.pos;
+  keys += row.slot * Stride;
+  values += row.slot * Stride;
   __shared__ float x[D], y[D], q[D], att[D], u[H], logits[V], scores[8][C];
   int i = threadIdx.x;
   if (i < D)
@@ -98,7 +109,7 @@ __global__ void forward(const float *w, float *keys, float *values, int token,
     for (int j = 1; j < V; j++)
       if (logits[j] > logits[best])
         best = j;
-    *out = best;
+    out[blockIdx.x] = best;
   }
 }
 
@@ -112,9 +123,9 @@ int main() {
   float *w, *k, *v;
   int *out;
   check(cudaMalloc(&w, host.size() * 4));
-  check(cudaMalloc(&k, N * C * KV * 4));
-  check(cudaMalloc(&v, N * C * KV * 4));
-  check(cudaMalloc(&out, 4));
+  check(cudaMalloc(&k, Slots * Stride * 4));
+  check(cudaMalloc(&v, Slots * Stride * 4));
+  check(cudaMalloc(&out, Slots * 4));
   check(cudaMemcpy(w, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   sockaddr_in addr{};
@@ -131,20 +142,46 @@ int main() {
   int client = accept(fd, nullptr, nullptr);
   if (client < 0)
     return 1;
-  // Little-endian (position, token) pairs. Only initialized prefixes can be
-  // read.
-  unsigned req[2], length = 0;
+  unsigned lengths[Slots]{};
   for (;;) {
-    auto n = recv(client, req, sizeof(req), MSG_WAITALL);
+    unsigned count;
+    auto n = recv(client, &count, sizeof(count), MSG_WAITALL);
     if (n == 0)
       return 0;
-    if (n != sizeof(req) || req[0] > length || req[0] >= C || req[1] >= V)
+    if (n != sizeof(count) || count == 0 || count > Slots)
       return 1;
-    forward<<<1, 256>>>(w, k, v, req[1], req[0], out);
-    int prediction;
-    check(cudaMemcpy(&prediction, out, 4, cudaMemcpyDeviceToHost));
-    length = req[0] + 1;
-    if (send(client, &prediction, 4, MSG_NOSIGNAL) != 4)
+    Batch batch{};
+    auto bytes = count * sizeof(Row);
+    if (recv(client, &batch, bytes, MSG_WAITALL) != ssize_t(bytes))
+      return 1;
+    bool seen[Slots]{}, copied[Slots]{};
+    for (unsigned i = 0; i < count; ++i) {
+      auto r = batch.rows[i];
+      if (r.slot >= Slots || seen[r.slot] || r.source >= Slots ||
+          r.token >= V || r.pos >= C || r.pos > lengths[r.source])
+        return 1;
+      seen[r.slot] = true;
+      copied[r.slot] = r.slot != r.source;
+    }
+    // Fork from the previous iteration before any source row advances.
+    for (unsigned i = 0; i < count; ++i) {
+      auto r = batch.rows[i];
+      if (r.source != r.slot) {
+        if (copied[r.source])
+          return 1;
+        for (float *base : {k, v})
+          check(cudaMemcpy2D(base + r.slot * Stride, C * KV * sizeof(float),
+                             base + r.source * Stride, C * KV * sizeof(float),
+                             r.pos * KV * sizeof(float), N,
+                             cudaMemcpyDeviceToDevice));
+      }
+      lengths[r.slot] = r.pos + 1;
+    }
+    forward<<<count, 256>>>(w, k, v, batch, out);
+    int predictions[Slots];
+    check(cudaMemcpy(predictions, out, count * 4, cudaMemcpyDeviceToHost));
+    if (send(client, predictions, count * 4, MSG_NOSIGNAL) !=
+        ssize_t(count * 4))
       return 1;
   }
 }

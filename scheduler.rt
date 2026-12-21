@@ -12,10 +12,15 @@ pub(super) struct Inbox {
     pub(super) replies: Vec<Option<Completion>>,
 }
 
-pub(super) fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
+pub(super) fn schedule(
+    weights: &[f32],
+    tok: &Tokenizer,
+    inbox: &Mutex<Inbox>,
+    mut gpu: Option<std::net::TcpStream>,
+) {
     let mut idle = Vec::new();
-    for _ in 0..inbox.lock().unwrap().replies.len() {
-        idle.push(Cache::new());
+    for slot in 0..inbox.lock().unwrap().replies.len() {
+        idle.push(Cache::new(slot));
     }
     let mut free = Vec::new();
     let mut batch: Vec<Sequence> = Vec::new();
@@ -43,7 +48,12 @@ pub(super) fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
             for seq in &batch {
                 let keep = seq.cache.common(&ids);
                 if keep > cache.common(&ids) {
-                    cache.fork_from(&seq.cache, keep, &mut free);
+                    if gpu.is_some() {
+                        cache.tokens = seq.cache.tokens[..keep].to_vec();
+                        cache.copy_from = Some(seq.cache.copy_from.unwrap_or(seq.cache.slot));
+                    } else {
+                        cache.fork_from(&seq.cache, keep, &mut free);
+                    }
                 }
             }
             batch.push(Sequence::new(cache, ids, limit, lane, &mut free));
@@ -52,7 +62,11 @@ pub(super) fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let done = advance(&mut batch, weights, &mut free);
+        let done = if let Some(stream) = &mut gpu {
+            super::cuda::advance(&mut batch, stream)
+        } else {
+            advance(&mut batch, weights, &mut free)
+        };
         for i in (0..batch.len()).rev() {
             if done[i] {
                 let seq = batch.swap_remove(i);

@@ -94,13 +94,17 @@ impl Page {
 }
 
 pub(super) struct Cache {
+    pub(super) slot: usize,
+    pub(super) copy_from: Option<usize>,
     pub(super) tokens: Vec<usize>,
     pages: Vec<Rc<Page>>,
 }
 
 impl Cache {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(slot: usize) -> Self {
         Self {
+            slot,
+            copy_from: None,
             tokens: Vec::new(),
             pages: Vec::new(),
         }

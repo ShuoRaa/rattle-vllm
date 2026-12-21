@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
 use std::io::{self, Write};
-use std::net::TcpStream;
+
 mod cuda;
 mod scheduler;
 mod stories;
@@ -78,12 +78,12 @@ fn main() {
         return api::serve(w, tok);
     }
     let mut gpu = if std::env::args().nth(1).as_deref() == Some("--cuda") {
-        Some(TcpStream::connect("127.0.0.1:18036").unwrap())
+        Some(cuda::connect())
     } else {
         None
     };
     let mut free = Vec::new();
-    let mut cache = Cache::new();
+    let mut cache = Cache::new(0);
     for line in io::stdin().lines() {
         let line = line.unwrap();
         let (count, prompt) = line.split_once(' ').unwrap_or((&line, ""));
@@ -101,7 +101,7 @@ fn main() {
         }
         let mut batch = vec![Sequence::new(cache, ids, n, 0, &mut free)];
         if let Some(stream) = &mut gpu {
-            cuda::generate(&mut batch[0], stream);
+            while !cuda::advance(&mut batch, stream)[0] {}
         } else {
             while !advance(&mut batch, &w, &mut free)[0] {}
         }

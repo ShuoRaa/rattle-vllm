@@ -206,9 +206,14 @@ fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: us
 
 pub fn serve(weights: Vec<f32>, tok: Tokenizer) {
     let mut args = std::env::args().skip(2);
+    let mut cuda = false;
     let mut slots = 2usize;
     let mut port = 8036u16;
     while let Some(flag) = args.next() {
+        if flag == "--cuda" {
+            cuda = true;
+            continue;
+        }
         let value = args.next().expect("expected a numeric option value");
         match flag.as_str() {
             "--slots" => slots = value.parse().expect("invalid slot count"),
@@ -217,6 +222,11 @@ pub fn serve(weights: Vec<f32>, tok: Tokenizer) {
         }
     }
     assert!(slots > 0 && slots <= 32 && port > 0);
+    let gpu = if cuda {
+        Some(super::cuda::connect())
+    } else {
+        None
+    };
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     let mut replies = Vec::new();
     for _ in 0..slots {
@@ -237,6 +247,6 @@ pub fn serve(weights: Vec<f32>, tok: Tokenizer) {
             let socket = listener.try_clone().unwrap();
             scope.spawn(move || worker(socket, tokenizer, shared, lane));
         }
-        schedule(&weights, &tok, &inbox);
+        schedule(&weights, &tok, &inbox, gpu);
     });
 }

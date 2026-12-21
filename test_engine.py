@@ -1,5 +1,6 @@
 """Black-box tests. Only this test driver needs Python."""
 import json
+import os
 import socket
 import subprocess
 import time
@@ -69,7 +70,15 @@ class EngineTest(unittest.TestCase):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1",port)) == 0:
                 self.fail(f"Port {port} is already in use")
-        proc = subprocess.Popen(["./engine", "--serve", "--slots", str(slots), "--port", str(port)])
+        command = ["./engine", "--serve", "--slots", str(slots), "--port", str(port)]
+        if os.environ.get("TEST_CUDA_HTTP") == "1":
+            helper = subprocess.Popen(["./stories-cuda"], stdout=subprocess.PIPE)
+            self.addCleanup(helper.stdout.close)
+            self.addCleanup(helper.wait, timeout=5)
+            self.addCleanup(helper.kill)
+            self.assertEqual(helper.stdout.readline(), b"ready\n")
+            command.append("--cuda")
+        proc = subprocess.Popen(command)
         try:
             for _ in range(100):
                 if proc.poll() is not None:

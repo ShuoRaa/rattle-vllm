@@ -21,18 +21,19 @@ Each line contains a generation limit and an optional prompt. The result contain
 5 10 4 ", there was a little girl named Lily"
 ```
 
-## Optional CUDA CLI
+## Optional CUDA execution
 
-The single-sequence CLI can run the complete Stories260K forward pass in a CUDA C++ helper. Rattle handles tokenization, prefix matching and generation. The helper holds a contiguous GPU cache and accepts one local client on port 18036. Use a trusted host and the same checkpoint in both processes. HTTP batching remains CPU-only.
+The CLI and HTTP scheduler can run the complete Stories260K forward pass in a CUDA C++ helper. Rattle handles tokenization, prefix matching and generation. The helper holds a contiguous GPU cache and accepts one local client on port 18036. Use a trusted host and the same checkpoint in both processes. Start the helper first, then run `./engine --serve --cuda --slots 4` for batched HTTP decoding. Rebuild both executables together when the wire format changes.
 
 Tested on an RTX 5090 with CUDA 13. Build and compare against CPU output with:
 
 ```sh
 nvcc -arch=sm_120 -O3 --fmad=false stories.cu -o stories-cuda
 python3 test_cuda.py
+TEST_CUDA_HTTP=1 python3 test_engine.py -v
 ```
 
-For interactive use, start `./stories-cuda` in one terminal and `./engine --cuda` in another. The helper exits when the CLI disconnects. This reference kernel uses one block per token and makes a loopback round trip per token.
+For interactive use, start `./stories-cuda` in one terminal and `./engine --cuda` in another. The helper exits when the CLI disconnects. Each iteration uses one loopback round trip and one CUDA launch with one block per active sequence. The helper reserves 32 contiguous slots (20 MiB of KV payload). Rattle assigns stable slot IDs across batch changes and requests device-to-device prefix copies on forks. GPU pages are not shared.
 
 ## Local HTTP demo
 
@@ -54,7 +55,7 @@ The loopback server implements a narrow subset of the OpenAI completions format.
 - [stories.rt](stories.rt) loads the fixed checkpoint layout, executes RMSNorm, grouped-query attention with RoPE, SwiGLU and greedy decoding. Each cache maps logical positions to independently allocated 16-token pages. Each page holds keys and values for all layers. Attention reads these pages directly in token order. A new prompt keeps the exact matching prefix up to its penultimate token and recomputes the last position for logits.
 - [tokenizer.rt](tokenizer.rt) loads the 512-piece vocabulary and performs score-based BPE with byte fallback.
 - [api.rt](api.rt) defaults to two HTTP threads and one [CPU scheduler](scheduler.rt). Each HTTP thread submits at most one request at a time. Between iterations the scheduler fills vacant slots using the longest matching prefix across idle and active caches. Each iteration advances all active sequences by one prompt or decode token, layer by layer. Completed requests leave immediately. The response header `X-Rattle-Peak-Batch` reports the largest batch the request joined.
-- When a new request matches an active sequence better than an idle cache, it shares reference-counted KV pages for the matching prefix. A write to a shared partial page copies it first. The scheduler recycles a detached page only after its last owner releases it. At default capacity, two 512-position caches need at most 64 pages (1.25 MiB of KV data). Matrix operations still run one row at a time. Continuous batching here provides interleaving, with no throughput claim.
+- On CPU, when a new request matches an active sequence better than an idle cache, it shares reference-counted KV pages for the matching prefix. A write to a shared partial page copies it first. The scheduler recycles a detached page only after its last owner releases it. At default capacity, two 512-position caches need at most 64 pages (1.25 MiB of KV data). Matrix operations still run one row at a time. Continuous batching here provides interleaving, with no throughput claim.
 - [test_engine.py](test_engine.py) uses the Python standard library for black-box tests. Stop the server first, then run `python3 test_engine.py -v`. Tests cover greedy text, prefix reuse versus fresh processes, page recycling, live prefix forks, mid-request slot refill, context limits and concurrent HTTP requests.
 
 ## Limits and provenance
