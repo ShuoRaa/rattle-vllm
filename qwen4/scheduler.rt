@@ -5,6 +5,10 @@ use std::time::Duration;
 
 // Socket workers own their response slots. Only the scheduler touches KV state.
 pub(super) struct Queue {
+    pub(super) completed: usize,
+    pub(super) aborted: usize,
+    pub(super) generated: usize,
+    pub(super) active: usize,
     pub(super) pending: Vec<(usize, Vec<usize>, usize)>,
     pub(super) events: Vec<Vec<usize>>,
     pub(super) cancelled: Vec<bool>,
@@ -19,6 +23,10 @@ impl Queue {
             events.push(Vec::new());
         }
         Self {
+            completed: 0,
+            aborted: 0,
+            generated: 0,
+            active: 0,
             pending: Vec::new(),
             events,
             cancelled: vec![false; slots],
@@ -35,7 +43,12 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
     let mut active: Vec<Job> = Vec::new();
     let mut sequences = Vec::new();
     loop {
-        let incoming = std::mem::take(&mut queue.lock().unwrap().pending);
+        let incoming = {
+            let mut q = queue.lock().unwrap();
+            let requests = std::mem::take(&mut q.pending);
+            q.active += requests.len();
+            requests
+        };
         for (lane, ids, limit) in incoming {
             sequences.push(Sequence::new(ids, limit));
             active.push(Job { lane, peak: 0 });
@@ -49,7 +62,10 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
             if queue.lock().unwrap().cancelled[lane] {
                 active.remove(i);
                 sequences.remove(i);
-                queue.lock().unwrap().results[lane] = Some((Vec::new(), 0));
+                let mut q = queue.lock().unwrap();
+                q.active -= 1;
+                q.aborted += 1;
+                q.results[lane] = Some((Vec::new(), 0));
             }
         }
         let mut start = 0;
@@ -71,7 +87,11 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
                     let job = active.remove(i);
                     let seq = sequences.remove(i);
                     let tokens = seq.ids[seq.prompt..].to_vec();
-                    queue.lock().unwrap().results[lane] = Some((tokens, job.peak));
+                    let mut q = queue.lock().unwrap();
+                    q.active -= 1;
+                    q.completed += 1;
+                    q.generated += tokens.len();
+                    q.results[lane] = Some((tokens, job.peak));
                     retained -= 1;
                 }
             }

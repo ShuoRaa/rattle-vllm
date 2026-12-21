@@ -40,3 +40,9 @@ The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf242
 The [interleaved Qwen4 run](qwen4-interleaved.json) uses the same prompts, ranks and request counts with four server slots. It passed 24/24 requests. At concurrency four, output throughput was 1.17 tokens/s and mean latency was 6.68 s. This small run does not establish a speedup. The separate scheduler test verifies that two short completions can finish while a longer prompt is still active.
 
 The [streaming run](qwen4-stream.json) used `STREAM=1 qwen4/perf.sh` on the same two devices. All 24 completions succeeded. Mean TTFT was 1.37, 2.68 and 5.31 seconds at concurrency 1, 2 and 4. Throughput stayed near 1.2 output tokens/s. Each two-token response gives only one inter-token interval. These results measure Rattle alone.
+
+### Two-rank release measurements
+
+The [resident expert run](qwen4-resident.json) enables Rattle release optimization and 16 GiB of FP8 caching on each card. The [batched run](qwen4-batched.json) adds grouped expert and dense projections. The same four slots and streaming workload were used on both runs. At concurrency four, the observed output rates were 2.78 and 4.46 tokens/s respectively. Both runs used repeated short inputs, so expert cache reuse can be high. Neither result predicts sustained performance for diverse prompts.
+
+The [1K streaming check](qwen4-1k.json) sent 1,019 copies of ID 220 followed by 760, 6511, 314, 9338, 369. One request generated 128 tokens in 92.11 s with 72.26 s TTFT. This synthetic workload validates the request length. Its repetitive content is not a quality benchmark.

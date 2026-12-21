@@ -359,8 +359,14 @@ mod scheduler;
 mod server;
 fn main() {
     let mut args = std::env::args().skip(1);
-    let first = args.next().unwrap();
-    if first == "--serve" {
+    let first = args.next().unwrap_or_else(|| String::from("--help"));
+    if first == "--help" || first == "-h" {
+        println!("rattlevllm serve [--slots N] [--port PORT]");
+        println!("rattlevllm COUNT TOKEN_ID...   (greedy Qwen4 FP8)");
+        println!("rattlevllm --test-index");
+        return;
+    }
+    if first == "--serve" || first == "serve" {
         return server::run();
     }
     if first == "--test-index" {

@@ -39,3 +39,9 @@ Run `./package.sh` on the build host for a Linux archive with executables, check
 ### Expert residency
 
 Set `QWEN_EXPERT_MIB` before launching the matrix worker to retain routed FP8 weights and their scale tiles in a separate per-device arena. It defaults to zero. Matrices are cached on first use until the configured budget fills. Uncached matrices use staging memory. On two otherwise idle 32 GiB cards use `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072 QWEN_EXPERT_MIB=16384`. This reserves about 20 GiB per rank plus runtime allocations. Smaller budgets are valid. Rebuild the engine and helper together with `./build.sh` for release optimization.
+
+### Managed local launch
+
+After preparing `tensors.idx` and `vocab.bin`, run `MODEL=/path/to/Qwen4-35B-A3B-FP8 ./serve.sh --slots 4 --port 18039`. The script defaults to GPUs 0 and 1 and the two-rank cache settings above. It starts the worker, waits for readiness and runs the Rattle-compiled `rattlevllm serve`. The old `qwen` command is a symlink. Termination stops both processes. A child exit stops the other process and returns failure to the caller. Use a process manager for restarts.
+
+Check `GET /health`, `GET /v1/models` and `GET /metrics` on the loopback port. Health confirms the HTTP listener responds. All endpoints share socket workers, so requests can queue at full occupancy. Monitor both process health and real generation. Metrics count scheduler completions and aborts, independently of successful socket delivery.

@@ -11,3 +11,4 @@ __pycache__/
 /qwen4/tensors.idx
 /dist/
 /qwen4/eval-results.*/
+/qwen4/rattlevllm
