@@ -23,3 +23,16 @@ Run `python3 benchmarks/check_reference.py` after building the engine. This comp
 [EvalScope results](qwen4-evalscope.json) were collected on the inference host via loopback with two RTX 5090s, two projection ranks and a 3072 MiB dense matrix cache per rank. Run [perf.sh](../qwen4/perf.sh) for the short workload. The server and helper started before the first request. All 24 requests succeeded. As client concurrency rose from 1 to 4, mean latency rose from 1.66 to 6.38 seconds. Serialized execution limits throughput. These tiny samples do not establish tail latency under sustained load.
 
 The last record is a separate boundary test. Its prompt contains 124 copies of ID 220 followed by 760, 6511, 314, 9338, 369. One request generated two tokens in 41.047 s. EvalScope reports full response latency as TTFT for these non-streaming requests. Streaming timing and per-token decode latency are unavailable.
+
+## Official vLLM comparison
+
+The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf2427521d543e4d41f4cc445db546) was resolved from upstream main on 2026-12-21. The baseline helper checks the local image revision against [vllm.sha](vllm.sha) and runs the immutable image ID. Set `VLLM_IMAGE` to the matching image, then run `benchmarks/vllm-baseline.sh --check`. With Rattle stopped and `MODEL` set to the same snapshot, start `benchmarks/vllm-baseline.sh` and run `PORT=18040 qwen4/perf.sh` on the same host. Run Rattle separately with port 18039. Both use greedy token IDs. Record admission failures and any explicit MAX_MODEL_LEN override. Neither of the available local images matched this commit. No official performance result has been recorded yet.
+
+| Upstream component under vllm/ | Local coverage | Next acceptance check |
+|---|---|---|
+| v1/engine/core.py and v1/core/sched/scheduler.py | Stories scheduling, separate Qwen4 execution | Admit short requests during Qwen4 prefill |
+| v1/core/kv_cache_manager.py | CPU Stories pages, contiguous Qwen4 history | Verify device page reuse under pressure |
+| v1/worker/gpu/model_runner.py | Batched Stories kernel, Qwen4 matrix calls | Compare batched logits with cold runs |
+| models/qwen4_exp/nvidia/model.py and common/qsa_indexer.py | FP8 text model and block selection | Compare real long-context token outputs |
+| distributed/parallel_state.py | Local projection row splits | Verify collectives and recovery |
+| entrypoints/openai/completion/serving.py | Non-streaming token IDs | Measure streaming TTFT and cancellation |
