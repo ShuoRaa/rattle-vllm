@@ -1,0 +1,92 @@
+{
+  "upstream_1k": [
+    {
+      "Test Duration (s)": 5.9435,
+      "Concurrency": 1,
+      "Request Rate (req/s)": -1.0,
+      "Total Requests": 1,
+      "Success Requests": 1,
+      "Failed Requests": 0,
+      "Stream Requests": 1,
+      "Non-Stream Requests": 0,
+      "Req Throughput (req/s)": 0.1682,
+      "Avg Latency (s)": 5.9435,
+      "Avg Input Tokens": 1024.0,
+      "Output Throughput (tok/s)": 21.536,
+      "Total Throughput (tok/s)": 193.8239,
+      "Avg TTFT (ms)": 84.86,
+      "Avg TPOT (ms)": 46.13,
+      "Avg ITL (ms)": 46.13,
+      "Avg Output Tokens": 128.0,
+      "Input Throughput (tok/s)": 0.0
+    },
+    {
+      "Test Duration (s)": 5.9214,
+      "Concurrency": 1,
+      "Request Rate (req/s)": -1.0,
+      "Total Requests": 1,
+      "Success Requests": 1,
+      "Failed Requests": 0,
+      "Stream Requests": 1,
+      "Non-Stream Requests": 0,
+      "Req Throughput (req/s)": 0.1689,
+      "Avg Latency (s)": 5.9214,
+      "Avg Input Tokens": 1024.0,
+      "Output Throughput (tok/s)": 21.6166,
+      "Total Throughput (tok/s)": 194.5493,
+      "Avg TTFT (ms)": 60.74,
+      "Avg TPOT (ms)": 46.15,
+      "Avg ITL (ms)": 46.15,
+      "Avg Output Tokens": 128.0,
+      "Input Throughput (tok/s)": 0.0
+    },
+    {
+      "Test Duration (s)": 5.9511,
+      "Concurrency": 1,
+      "Request Rate (req/s)": -1.0,
+      "Total Requests": 1,
+      "Success Requests": 1,
+      "Failed Requests": 0,
+      "Stream Requests": 1,
+      "Non-Stream Requests": 0,
+      "Req Throughput (req/s)": 0.168,
+      "Avg Latency (s)": 5.9511,
+      "Avg Input Tokens": 1024.0,
+      "Output Throughput (tok/s)": 21.5087,
+      "Total Throughput (tok/s)": 193.5782,
+      "Avg TTFT (ms)": 57.67,
+      "Avg TPOT (ms)": 46.4,
+      "Avg ITL (ms)": 46.4,
+      "Avg Output Tokens": 128.0,
+      "Input Throughput (tok/s)": 0.0
+    }
+  ],
+  "hits_before": 3264.0,
+  "buffered": [
+    {
+      "tokens": 2055,
+      "rattle_seconds": 27.213173180818558,
+      "upstream_seconds": 0.18314937129616737,
+      "text": " Paris."
+    },
+    {
+      "tokens": 2055,
+      "rattle_seconds": 27.55244343355298,
+      "upstream_seconds": 0.15219439566135406,
+      "text": " Paris."
+    },
+    {
+      "tokens": 2055,
+      "rattle_seconds": 27.159301225095987,
+      "upstream_seconds": 0.15347041934728622,
+      "text": " Paris."
+    },
+    {
+      "tokens": 4096,
+      "rattle_seconds": 54.18809621408582,
+      "upstream_seconds": 0.20540723577141762,
+      "text": " Paris."
+    }
+  ],
+  "hits_after": 3264.0
+}

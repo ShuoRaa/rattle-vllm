@@ -20,16 +20,30 @@ uv pip install --target "$root" --python-version 3.14 --no-deps --only-binary :a
     humming-kernels==0.1.21.post1 pynvvideocodec==3.0.0
 # Optional source replay keeps the wheel's extension binaries and metadata.
 # Validate the source independently so the wheel version stays truthful.
-if [[ ${SOURCE_A2:-0} == 1 ]]; then
-    source_pin=a2d80a367b857fef10e74668fea7eefc9833d119
+snapshot=${SOURCE_SNAPSHOT:-wheel}
+if [[ ${SOURCE_A2:-0} == 1 ]]; then snapshot=a2d80a367; fi
+case "$snapshot" in
+    wheel) ;;
+    a2d80a367)
+        source_pin=a2d80a367b857fef10e74668fea7eefc9833d119
+        source_digest=64fda29759bd28e3bd2561709e507b34a666ec4ab790dfb1205dd06b24f0f9b6 ;;
+    82a2e12f8)
+        source_pin=82a2e12f89573f753620d2150874ea2b6755fc52
+        source_digest=456336966b2f704172605ff040a999d5a4a435098bcc525fd8250cb0544f9373 ;;
+    *) echo "Unknown source snapshot $snapshot" >&2; exit 2 ;;
+esac
+if [[ $snapshot != wheel ]]; then
     archive="$source_pin.tar.gz"
     if [[ ! -f $archive ]]; then
         curl -fL --retry 3 "https://codeload.github.com/vllm-project/vllm/tar.gz/$source_pin" -o "$archive.tmp"
         mv "$archive.tmp" "$archive"
     fi
-    echo "64fda29759bd28e3bd2561709e507b34a666ec4ab790dfb1205dd06b24f0f9b6  $archive" | sha256sum -c -
+    echo "$source_digest  $archive" | sha256sum -c -
     tar -xzf "$archive" -C "$root" --strip-components=1 "vllm-$source_pin/vllm"
     rm -f "$root/vllm/model_executor/models/bailing_moe_v3.py"
+    if [[ $snapshot == 82a2e12f8 ]]; then
+        rm -f "$root/vllm/model_executor/models/"bailing_moe_v3_{mtp,vl}.py
+    fi
     echo "source=$source_pin extensions=$pin"
 fi
 model=$(realpath "${MODEL:?Set MODEL to the Qwen4 FP8 directory}")

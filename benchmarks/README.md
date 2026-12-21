@@ -143,3 +143,23 @@ Both engines ran separately on the same two RTX 5090s and Qwen4 FP8 snapshot. Us
 Compare [Rattle short](delta-short.json) with [upstream short](main-a2-short.json). Counts of exact texts grouped by prompt matched for 21 of 24 samples. Rattle produced a comma after Rome six times. Upstream emitted three commas and three periods. The [Rattle 1K](delta-1k.json) and [upstream 1K](main-a2-1k.json) continuations had the same UTF-8 digest as the earlier 128-token result. The [Rattle sparse](delta-sparse.json) and [upstream sparse](main-a2-sparse.json) continuations both read “ Paris.”. These cases do not establish numerical parity.
 
 Per linear layer and row the steady-state worker payload falls from 26,688 FP32 values to 4,098 including the lane and position, excluding headers and initial weight loads. Greedy selection returns one ID in place of 248,320 scores. The worker still copies logits from device to host. Four slots used 22,152 MiB per GPU during this run. The one-hour test above covered the previous revision.
+
+### Grouped experts, residual mixing and batched PLE
+
+Revision 761a696 processes up to 32 positions per chunk. The worker batches routed experts, keeps whole shared experts on device and combines residual mixer projections. PLE lookups and projections use one call per chunk. [Intermediate trials](prefill-trials.json) cover grouped experts, residual mixing, shared expert fusion and the 32-row chunk in that order. The extra warm grouped run followed the long prompt.
+
+The [upstream snapshot](https://github.com/vllm-project/vllm/tree/82a2e12f89573f753620d2150874ea2b6755fc52) wheel index returned HTTP 404. Run `SOURCE_SNAPSHOT=82a2e12f8 bash benchmarks/vllm-wheel.sh --check` to verify the source archive and the original 5a02ff785 extension wheel. Omit `--check` to serve. The [20-commit diff](https://github.com/vllm-project/vllm/compare/5a02ff785caf2427521d543e4d41f4cc445db546...82a2e12f89573f753620d2150874ea2b6755fc52) had no csrc changes. This reference runs the new Python sources with the older binary extensions, eager mode and TP2. Both servers used the same checkpoint separately on GPUs 0 and 1.
+
+Run `STREAM=1 bash qwen4/perf.sh` then `bash benchmarks/long-eval.sh` three times on each endpoint using PORT 18039 and 18040 respectively. [Rattle results](prefill-replay.json) and [upstream results](upstream-82-replay.json) alternate the three short concurrency levels with a single 1,024-input, 128-output request in each round. For isolated long inputs set a different `CACHE_SALT` for each upstream long-eval run and use `--cache-salt` for upstream long_prompt.py. [Isolated results](isolated-inputs.json) include 2,055 and 4,096 token buffered requests. The upstream prefix hit counter stayed at 3,264 during isolated tests.
+
+| Workload | Rattle | Upstream source overlay |
+|---|---:|---:|
+| 5 in / 2 out, concurrency 1, output tokens/s | 17.37 | 19.54 |
+| Concurrency 2, output tokens/s | 20.52 | 21.27 |
+| Concurrency 4, output tokens/s | 23.17 | 37.00 |
+| 1,024 in / 128 out, isolated first token | 13.430 s | 0.061 s |
+| Same, total time | 16.470 s | 5.944 s |
+| 2,055 in / 2 out, buffered | 27.213 s | 0.153 s |
+| 4,096 in / 2 out, buffered, single run | 54.188 s | 0.205 s |
+
+Numbers are three-run medians except the 4,096-token row. Rattle concurrency-four throughput ranged from 22.38 to 32.05 tokens/s. Upstream ranged from 20.99 to 37.15. The earlier delta result of 14.63 tokens/s and 29.58 s for 1K was a single historical run. There were 72 successful short completions per engine. Grouping exact texts by input, 69 of 72 matched. Upstream emitted two periods instead of commas after Rome and one underscore answer instead of Berlin. All three unsalted 128-token outputs per engine matched the previous UTF-8 digest. These repeated whitespace prompts test length and throughput only.
