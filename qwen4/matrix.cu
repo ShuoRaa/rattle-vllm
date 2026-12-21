@@ -89,6 +89,16 @@ int main(int argc, char **argv) {
     tensors[name] = {m.p + off, type, r, c};
   }
   require(idx.eof() && tensors.count("lm_head.weight"));
+  // Reserve a bounded arena once. Prefer dense weights reused by every token.
+  const char *limit = getenv("QWEN_CACHE_MIB");
+  size_t capacity = limit ? stoul(limit) : 6144;
+  require(capacity <= 24576);
+  capacity <<= 20;
+  char *arena = nullptr;
+  if (capacity)
+    check(cudaMalloc(&arena, capacity));
+  size_t used = 0;
+  map<string, char *> resident;
   char *dw;
   float *dx, *dy, *ds;
   check(cudaMalloc(&dw, 1024ull * 1024 * 1024));
@@ -130,9 +140,19 @@ int main(int argc, char **argv) {
                 s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
         check(cudaMemcpy(ds, s.p, s.rows * s.cols * 4, cudaMemcpyHostToDevice));
       }
-      check(cudaMemcpy(dw, a.p, bytes, cudaMemcpyHostToDevice));
+      char *matrix = dw;
+      if (resident.count(key))
+        matrix = resident.at(key);
+      else {
+        if (!fp && bytes <= capacity - used) {
+          matrix = arena + used;
+          resident[key] = matrix;
+          used += bytes;
+        }
+        check(cudaMemcpy(matrix, a.p, bytes, cudaMemcpyHostToDevice));
+      }
       check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-      mv<<<a.rows, 256>>>(dw, fp ? ds : nullptr, dx, dy, a.cols);
+      mv<<<a.rows, 256>>>(matrix, fp ? ds : nullptr, dx, dy, a.cols);
       check(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
     } else {
       size_t start = size_t(h[3]) * a.cols;
