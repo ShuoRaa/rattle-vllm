@@ -15,7 +15,7 @@ For one request start `./matrix "$MODEL" tensors.idx` and wait for `ready`. In a
 
 Rattle evaluates all 40 text layers, including four residual streams, n-gram embeddings, recurrent gated delta attention, dense causal attention for short sequences and eight routed experts plus a shared expert. The helper maps checkpoint files, reads rows and performs BF16 and block-scaled FP8 matrix-vector products with FP32 accumulation. Python prepares the index and drives tests. Neither inference executable loads vLLM, Transformers or PyTorch.
 
-The implementation follows the model configuration and equations in the Apache-2.0 [Transformers Qwen4 implementation](https://github.com/huggingface/transformers/tree/main/src/transformers/models/qwen4_exp). It hardcodes the observed PLE parameters. Activations use FP32. The context check uses the checkpoint limit of 1,048,576 evaluated positions. The indexer pools four keys per block and selects up to 512 blocks plus the unfinished tail. Run `./qwen --test-index` for a synthetic 2,055-position selection check. A 129-token real prompt returned the expected next token on RTX 5090. Longer inputs, including full context, have not been validated end to end. The CPU retains attention history, and compute time and host memory grow with sequence length. Multimodal input, chat formatting and speculative decoding are unsupported. The three factual completions are smoke checks only. Logit parity and production reliability remain unverified.
+The implementation follows the model configuration and equations in the Apache-2.0 [Transformers Qwen4 implementation](https://github.com/huggingface/transformers/tree/main/src/transformers/models/qwen4_exp). It hardcodes the observed PLE parameters. Activations use FP32. The context check uses the checkpoint limit of 1,048,576 evaluated positions. The indexer pools four keys per block and selects up to 512 blocks plus the unfinished tail. Run `./qwen --test-index` for a synthetic 2,055-position selection check. A 129-token real prompt returned the expected next token on RTX 5090. Longer inputs, including full context, have not been validated end to end. The CPU retains attention history, and compute time and host memory grow with sequence length. Multimodal input and speculative decoding are unsupported. The three factual completions are smoke checks only. Logit parity and production reliability remain unverified.
 
 The helper reserves 6144 MiB for frequently used BF16 matrices and 1 GiB of staging space in addition to runtime overhead. Set `QWEN_CACHE_MIB=0` before starting the helper to stream all matrices. FP8 expert weights are streamed unless the expert arena is enabled. On one RTX 5090, two runs of `./qwen 3 760 6511 314 9338 369` took 3.002 and 3.663 seconds with caching disabled and 2.179 and 2.191 seconds with caching enabled. Each run started with a fresh helper, measured after readiness, and produced IDs 11751, 13, 561. These short runs include cache population and do not measure steady-state throughput.
 
@@ -48,7 +48,7 @@ Check `GET /health`, `GET /v1/models` and `GET /metrics` on the loopback port. H
 
 ### Plain text
 
-Run `./rattlevllm tokenize 'The capital of France is'` from the prepared model directory. For HTTP use a single string in `prompt`. The runtime performs Unicode splitting and ranked byte-pair merges in Rattle. It treats special-token spellings as ordinary text. No chat template is applied.
+Run `./rattlevllm tokenize 'The capital of France is'` from the prepared model directory. For HTTP use a single string in `prompt`. The runtime performs Unicode splitting and ranked byte-pair merges in Rattle. It treats special-token spellings as ordinary text. The plain completions route applies no chat template.
 
 ```sh
 curl -sS http://127.0.0.1:18039/v1/completions \
@@ -57,3 +57,15 @@ curl -sS http://127.0.0.1:18039/v1/completions \
 ```
 
 The optional `python3 test_tokenizer.py "$MODEL"` check uses the Python tokenizers package as a reference. It compares 312 ordinary-text examples. Unicode classification follows the Python Unicode database used at export, so unseen inputs can still differ. Run `python3 test_text.py` against an idle server for UTF-8, escaped Unicode, ID and metrics checks.
+
+### Text chat
+
+`POST /v1/chat/completions` accepts a text-only conversation ending in a user turn. Supported roles are system, user and assistant. Reasoning defaults to off and only that mode is implemented. Sampling is greedy. Strings are encoded separately from the template control tokens. Set `stream` to true for SSE. Tool requests, media and nonzero temperature are rejected.
+
+```sh
+curl -sS http://127.0.0.1:18039/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-FP8","messages":[{"role":"user","content":"What is 2+2? Answer with only the number."}],"max_tokens":6}'
+```
+
+`python3 test_chat.py` exercises the optional OpenAI client, including model discovery, multi-turn text, streaming usage and rejection of unsupported tools. SDK smoke coverage does not imply full protocol compatibility.

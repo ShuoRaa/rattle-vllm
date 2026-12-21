@@ -355,6 +355,7 @@ fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
     result
 }
 mod batch;
+mod chat;
 mod json;
 mod scheduler;
 mod server;

@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Text-only Qwen4 conversation formatting with reasoning disabled.
+use super::{json::string, tokenizer::Tokenizer};
+fn start(ids: &mut Vec<usize>, tok: &Tokenizer, role: &str) {
+    ids.push(248045);
+    ids.extend_from_slice(&tok.encode(&format!("{role}\n")));
+}
+fn end(ids: &mut Vec<usize>, tok: &Tokenizer) {
+    ids.push(248046);
+    ids.extend_from_slice(&tok.encode("\n"));
+}
+pub(super) fn messages(s: &mut &str, tok: &Tokenizer) -> Option<Vec<usize>> {
+    let mut ids = Vec::new();
+    start(&mut ids, tok, "system");
+    ids.extend_from_slice(&tok.encode("Reasoning effort is set to off."));
+    end(&mut ids, tok);
+    *s = s.strip_prefix('[')?.trim_start();
+    let mut last_user = false;
+    loop {
+        *s = s.strip_prefix('{')?.trim_start();
+        let mut role = None;
+        let mut content = None;
+        loop {
+            let field = string(s)?;
+            *s = s.trim_start().strip_prefix(':')?.trim_start();
+            match field.as_str() {
+                "role" if role.is_none() => role = Some(string(s)?),
+                "content" if content.is_none() => content = Some(string(s)?),
+                _ => return None,
+            }
+            *s = s.trim_start();
+            if let Some(tail) = s.strip_prefix('}') {
+                *s = tail.trim_start();
+                break;
+            }
+            *s = s.strip_prefix(',')?.trim_start();
+        }
+        let role = role?;
+        let content = content?;
+        if role != "system" && role != "user" && role != "assistant" {
+            return None;
+        }
+        start(&mut ids, tok, &role);
+        last_user = role == "user";
+        if role == "assistant" {
+            ids.extend_from_slice(&[248068, 248069]);
+            ids.extend_from_slice(&tok.encode(content.trim()));
+        } else {
+            // Control IDs are added only by the renderer, never by user text.
+            ids.extend_from_slice(&tok.encode(&content));
+        }
+        end(&mut ids, tok);
+        if let Some(tail) = s.strip_prefix(']') {
+            *s = tail;
+            break;
+        }
+        *s = s.strip_prefix(',')?.trim_start();
+    }
+    if !last_user {
+        return None;
+    }
+    start(&mut ids, tok, "assistant");
+    ids.extend_from_slice(&[248068, 248069]);
+    Some(ids)
+}
