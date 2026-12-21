@@ -94,17 +94,28 @@ int main(int argc, char **argv) {
   size_t capacity = limit ? stoul(limit) : 6144;
   require(capacity <= 24576);
   capacity <<= 20;
-  char *arena = nullptr;
-  if (capacity)
-    check(cudaMalloc(&arena, capacity));
-  size_t used = 0;
-  map<string, char *> resident;
-  char *dw;
-  float *dx, *dy, *ds;
-  check(cudaMalloc(&dw, 1024ull * 1024 * 1024));
-  check(cudaMalloc(&dx, 8192 * 4));
-  check(cudaMalloc(&dy, 248320 * 4));
-  check(cudaMalloc(&ds, 1024 * 1024));
+  const char *parallel = getenv("QWEN_TP");
+  int available = 0;
+  check(cudaGetDeviceCount(&available));
+  int tp = parallel ? stoi(parallel) : 1;
+  require((tp == 1 || tp == 2 || tp == 4) && tp <= available);
+  struct Device {
+    char *arena = nullptr, *staging;
+    float *dx, *dy, *ds;
+    size_t used = 0;
+    map<string, char *> resident;
+  };
+  vector<Device> devices(tp);
+  for (int i = 0; i < tp; i++) {
+    check(cudaSetDevice(i));
+    auto &d = devices[i];
+    if (capacity)
+      check(cudaMalloc(&d.arena, capacity));
+    check(cudaMalloc(&d.staging, 1024ull * 1024 * 1024));
+    check(cudaMalloc(&d.dx, 8192 * 4));
+    check(cudaMalloc(&d.dy, 248320 * 4));
+    check(cudaMalloc(&d.ds, 1024 * 1024));
+  }
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -134,26 +145,43 @@ int main(int argc, char **argv) {
       bool fp = a.type == "F8_E4M3";
       size_t bytes = a.rows * a.cols * (fp ? 1 : 2);
       require((fp || a.type == "BF16") && bytes <= 1024ull * 1024 * 1024);
-      if (fp) {
-        auto s = tensors.at(key + "_scale_inv");
-        require(s.type == "F32" && s.rows * 128 == a.rows &&
-                s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
-        check(cudaMemcpy(ds, s.p, s.rows * s.cols * 4, cudaMemcpyHostToDevice));
-      }
-      char *matrix = dw;
-      if (resident.count(key))
-        matrix = resident.at(key);
-      else {
-        if (!fp && bytes <= capacity - used) {
-          matrix = arena + used;
-          resident[key] = matrix;
-          used += bytes;
+      // Finish on 128-row boundaries so FP8 scale tiles stay intact.
+      int parts = a.rows >= 512 && a.rows % (128 * tp) == 0 ? tp : 1;
+      size_t rows = a.rows / parts, chunk = bytes / parts;
+      for (int rank = 0; rank < parts; rank++) {
+        if (tp > 1)
+          check(cudaSetDevice(rank));
+        auto &d = devices[rank];
+        if (fp) {
+          auto s = tensors.at(key + "_scale_inv");
+          require(s.type == "F32" && s.rows * 128 == a.rows &&
+                  s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
+          size_t scales = s.rows * s.cols * 4 / parts;
+          check(cudaMemcpy(d.ds, s.p + rank * scales, scales,
+                           cudaMemcpyHostToDevice));
         }
-        check(cudaMemcpy(matrix, a.p, bytes, cudaMemcpyHostToDevice));
+        char *matrix = d.staging;
+        if (d.resident.count(key))
+          matrix = d.resident.at(key);
+        else {
+          if (!fp && chunk <= capacity - d.used) {
+            matrix = d.arena + d.used;
+            d.resident[key] = matrix;
+            d.used += chunk;
+          }
+          check(cudaMemcpy(matrix, a.p + rank * chunk, chunk,
+                           cudaMemcpyHostToDevice));
+        }
+        check(cudaMemcpy(d.dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        mv<<<rows, 256>>>(matrix, fp ? d.ds : nullptr, d.dx, d.dy, a.cols);
+        check(cudaGetLastError());
       }
-      check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-      mv<<<a.rows, 256>>>(matrix, fp ? ds : nullptr, dx, dy, a.cols);
-      check(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+      for (int rank = 0; rank < parts; rank++) {
+        if (tp > 1)
+          check(cudaSetDevice(rank));
+        check(cudaMemcpy(y.data() + rank * rows, devices[rank].dy, rows * 4,
+                         cudaMemcpyDeviceToHost));
+      }
     } else {
       size_t start = size_t(h[3]) * a.cols;
       require(start + y.size() <= a.rows * a.cols);
