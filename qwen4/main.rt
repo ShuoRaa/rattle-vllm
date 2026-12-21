@@ -7,6 +7,9 @@ const HC: usize = 8192;
 const EOS: usize = 248044;
 struct Model {
     io: TcpStream,
+    free: Vec<usize>,
+    capacity: usize,
+    weights: std::collections::HashMap<String, Vec<f32>>,
 }
 fn exp(x: f32) -> f32 {
     (x as f64).exp() as f32
@@ -35,6 +38,19 @@ fn normalize(x: &mut [f32], w: &[f32], size: usize, unit: bool) {
     }
 }
 impl Model {
+    fn connect() -> Self {
+        let mut m = Self {
+            io: TcpStream::connect("127.0.0.1:18038").unwrap(),
+            free: Vec::new(),
+            capacity: 0,
+            weights: std::collections::HashMap::new(),
+        };
+        m.capacity = m.call("@kv.capacity", &[], 1, 0)[0] as usize;
+        for i in (0..m.capacity).rev() {
+            m.free.push(i);
+        }
+        m
+    }
     fn call(&mut self, key: &str, x: &[f32], n: usize, row: usize) -> Vec<f32> {
         let mut data = Vec::new();
         for i in [key.len(), x.len(), n, row] {
@@ -63,7 +79,13 @@ impl Model {
         self.call(&format!("{k}.weight"), x, n, 0)
     }
     fn get(&mut self, k: &str, n: usize) -> Vec<f32> {
-        self.call(k, &[], n, 0)
+        if let Some(w) = self.weights.get(k) {
+            assert_eq!(w.len(), n);
+            return w.clone();
+        }
+        let w = self.call(k, &[], n, 0);
+        self.weights.insert(k.to_string(), w.clone());
+        w
     }
 }
 fn argmax(x: &[f32]) -> usize {
@@ -80,8 +102,6 @@ struct State {
     mem: Vec<f32>,
     pool: Vec<f32>,
     blocks: Vec<Vec<f32>>,
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
 }
 fn conv(history: &mut Vec<Vec<f32>>, x: Vec<f32>, w: &[f32], d: usize) -> Vec<f32> {
     let mut y = vec![0.0; x.len()];
@@ -196,8 +216,15 @@ impl Model {
         }
         select_blocks(&s.blocks, &qk[..512], pos + 1)
     }
-    fn full(&mut self, p: &str, x: &[f32], s: &mut State) -> Vec<f32> {
-        let pos = s.keys.len();
+    fn full(
+        &mut self,
+        p: &str,
+        x: &[f32],
+        s: &mut State,
+        pos: usize,
+        pages: &[usize],
+        layer: usize,
+    ) -> Vec<f32> {
         let visible = self.visible(p, x, s, pos);
         let mut q = self.mv(&format!("{p}.q_proj"), x, 8192);
         let mut k = self.mv(&format!("{p}.k_proj"), x, 512);
@@ -212,31 +239,24 @@ impl Model {
         for h in 0..2 {
             rotate(&mut k[h * 256..h * 256 + 256], pos);
         }
-        s.keys.push(k);
-        s.values.push(v);
-        let mut y = vec![0.0; 4096];
+        let mut input = Vec::new();
         for h in 0..16 {
-            let at = h * 512;
-            let key = h / 8 * 256;
-            let query = &mut q[at..at + 256];
+            let query = &mut q[h * 512..h * 512 + 256];
             normalize(query, &qw, 256, true);
             rotate(query, pos);
-            let mut scores = Vec::new();
-            for &t in &visible {
-                let row = &s.keys[t];
-                scores.push(dot(query, &row[key..key + 256]) / 16.0);
-            }
-            let max = scores[argmax(&scores)];
-            let mut sum = 0.0;
-            for j in 0..scores.len() {
-                let a = exp(scores[j] - max);
-                sum += a;
-                for i in 0..256 {
-                    y[h * 256 + i] += a * s.values[visible[j]][key + i];
-                }
-            }
+            input.extend_from_slice(query);
+        }
+        input.extend_from_slice(&k);
+        input.extend_from_slice(&v);
+        for t in visible {
+            input.push((pages[t / 16] * 16 + t % 16) as f32);
+        }
+        // Sparse selection can omit the block containing the write.
+        input.push((pages[pos / 16] * 16 + pos % 16) as f32);
+        let mut y = self.call("@kv.attention", &input, 4096, layer);
+        for h in 0..16 {
             for i in 0..256 {
-                y[h * 256 + i] *= sig(q[at + 256 + i]) / sum;
+                y[h * 256 + i] *= sig(q[h * 512 + 256 + i]);
             }
         }
         self.mv(&format!("{p}.o_proj"), &y, D)
@@ -403,9 +423,11 @@ fn main() {
             && count <= MAX_POSITIONS
             && ids.len() <= MAX_POSITIONS - count + 1
     );
-    let mut m = Model {
-        io: TcpStream::connect("127.0.0.1:18038").unwrap(),
-    };
+    let mut m = Model::connect();
+    assert!(
+        ids.len() + count - 1 <= m.capacity * 16,
+        "increase QWEN_KV_MIB"
+    );
     let mut batch = vec![Sequence::new(ids, count)];
     loop {
         let before = batch[0].ids.len();
@@ -422,6 +444,7 @@ fn main() {
 }
 
 struct Sequence {
+    pages: Vec<usize>,
     ids: Vec<usize>,
     prompt: usize,
     limit: usize,
@@ -438,11 +461,10 @@ impl Sequence {
                 mem: Vec::new(),
                 pool: vec![0.0; 128],
                 blocks: Vec::new(),
-                keys: Vec::new(),
-                values: Vec::new(),
             });
         }
         Self {
+            pages: Vec::new(),
             prompt: ids.len(),
             ids,
             limit,

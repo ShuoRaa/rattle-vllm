@@ -5,6 +5,11 @@ use std::time::Duration;
 
 // Socket workers own their response slots. Only the scheduler touches KV state.
 pub(super) struct Queue {
+    pub(super) capacity: usize,
+    pub(super) reserved: usize,
+    pub(super) used: usize,
+    pub(super) peak: usize,
+    pub(super) rejected: usize,
     pub(super) completed: usize,
     pub(super) aborted: usize,
     pub(super) generated: usize,
@@ -15,7 +20,7 @@ pub(super) struct Queue {
     pub(super) results: Vec<Option<(Vec<usize>, usize)>>,
 }
 impl Queue {
-    pub(super) fn new(slots: usize) -> Self {
+    pub(super) fn new(slots: usize, capacity: usize) -> Self {
         let mut events = Vec::new();
         let mut results = Vec::new();
         for _ in 0..slots {
@@ -23,6 +28,11 @@ impl Queue {
             events.push(Vec::new());
         }
         Self {
+            capacity,
+            reserved: 0,
+            used: 0,
+            peak: 0,
+            rejected: 0,
             completed: 0,
             aborted: 0,
             generated: 0,
@@ -61,8 +71,11 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
             let lane = active[i].lane;
             if queue.lock().unwrap().cancelled[lane] {
                 active.remove(i);
-                sequences.remove(i);
+                let mut seq = sequences.remove(i);
                 let mut q = queue.lock().unwrap();
+                model.free.append(&mut seq.pages);
+                q.used = model.capacity - model.free.len();
+                q.reserved -= (seq.prompt + seq.limit + 14) / 16;
                 q.active -= 1;
                 q.aborted += 1;
                 q.results[lane] = Some((Vec::new(), 0));
@@ -76,6 +89,11 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
                 before.push(sequences[i].ids.len());
             }
             let done = model.advance_rows(&mut sequences[start..end]);
+            {
+                let mut q = queue.lock().unwrap();
+                q.used = model.capacity - model.free.len();
+                q.peak = q.peak.max(q.used);
+            }
             let mut retained = end - start;
             for i in (start..end).rev() {
                 let lane = active[i].lane;
@@ -85,9 +103,12 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
                 }
                 if done[i - start] {
                     let job = active.remove(i);
-                    let seq = sequences.remove(i);
+                    let mut seq = sequences.remove(i);
                     let tokens = seq.ids[seq.prompt..].to_vec();
                     let mut q = queue.lock().unwrap();
+                    model.free.append(&mut seq.pages);
+                    q.used = model.capacity - model.free.len();
+                    q.reserved -= (seq.prompt + seq.limit + 14) / 16;
                     q.active -= 1;
                     q.completed += 1;
                     q.generated += tokens.len();

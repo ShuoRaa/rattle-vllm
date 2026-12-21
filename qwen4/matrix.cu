@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
+#include "paged.cuh"
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -107,7 +109,16 @@ int main(int argc, char **argv) {
   size_t expert_capacity = expert_limit ? stoul(expert_limit) : 0;
   require(expert_capacity <= 24576);
   expert_capacity <<= 20;
+  // Page IDs are shared across layers; distribute whole layers across ranks.
+  const char *kv_limit = getenv("QWEN_KV_MIB");
+  size_t kv_mib = kv_limit ? stoul(kv_limit) : 1024;
+  require(kv_mib >= 1 && kv_mib <= 24576);
+  size_t layers = (LayerCount + tp - 1) / tp;
+  size_t pages =
+      (kv_mib << 20) / (layers * PageTokens * KVStride * sizeof(float));
+  require(pages && pages * PageTokens < (1u<<24));
   struct Device {
+    float *kv = nullptr;
     char *arena = nullptr, *staging;
     float *dx, *dy, *ds;
     char *experts = nullptr;
@@ -118,6 +129,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < tp; i++) {
     check(cudaSetDevice(i));
     auto &d = devices[i];
+    check(cudaMalloc(&d.kv, pages * layers * PageTokens * KVStride * sizeof(float)));
     if (expert_capacity)
       check(cudaMalloc(&d.experts, expert_capacity));
     if (capacity)
@@ -147,6 +159,46 @@ int main(int argc, char **argv) {
             h[2] <= Batch * 248320);
     string key(h[0], ' ');
     require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
+    if (key == "@kv.capacity") {
+      require(!h[1] && h[2] == 1);
+      float result = float(pages);
+      require(send(client, &result, sizeof(result), MSG_NOSIGNAL) ==
+              sizeof(result));
+      continue;
+    }
+    if (key == "@kv.attention") {
+      unsigned layer = h[3];
+      require(layer < LayerCount && h[2] == QuerySize &&
+              h[1] > QuerySize + KVStride + 1 &&
+              h[1] <= QuerySize + KVStride + MaxVisible + 1);
+      const unsigned count = h[1] - QuerySize - KVStride - 1;
+      vector<float> input(h[1]), output(QuerySize);
+      require(recv(client, input.data(), h[1] * 4, MSG_WAITALL) ==
+              ssize_t(h[1] * 4));
+      for (unsigned i = QuerySize + KVStride; i < h[1]; i++)
+        require(input[i] >= 0 && input[i] < pages * PageTokens &&
+                truncf(input[i]) == input[i]);
+      int rank = layer % tp;
+      check(cudaSetDevice(rank));
+      auto &d = devices[rank];
+      auto *arena = d.kv + size_t(layer / tp) * pages * PageTokens * KVStride;
+      const size_t dest = size_t(input.back()) * KVStride;
+      check(cudaMemcpy(d.dx, input.data(), h[1] * 4, cudaMemcpyHostToDevice));
+      check(cudaMemcpyAsync(arena + dest, d.dx + QuerySize, KVStride * 4,
+                            cudaMemcpyDeviceToDevice));
+      paged_attention<<<16, 256>>>(arena, d.dx, d.dy, count);
+      check(cudaMemcpy(output.data(), d.dy, QuerySize * 4,
+                       cudaMemcpyDeviceToHost));
+      size_t left = QuerySize * 4;
+      const char *data = reinterpret_cast<const char *>(output.data());
+      while (left) {
+        auto sent = send(client, data, left, MSG_NOSIGNAL);
+        require(sent > 0);
+        data += sent;
+        left -= sent;
+      }
+      continue;
+    }
     auto a = tensors.at(key);
     vector<float> x(h[1]), y(h[2]);
     if (!x.empty()) {

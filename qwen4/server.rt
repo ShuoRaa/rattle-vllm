@@ -169,9 +169,7 @@ pub(super) fn run() {
         i += len;
     }
     assert_eq!(vocab.len(), 248044);
-    let mut model = Model {
-        io: TcpStream::connect("127.0.0.1:18038").unwrap(),
-    };
+    let mut model = Model::connect();
     let mut slots = 4usize;
     let mut port = 18039u16;
     let mut args = std::env::args().skip(2);
@@ -185,7 +183,7 @@ pub(super) fn run() {
     }
     assert!(slots > 0 && port > 0);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
-    let queue = Mutex::new(Queue::new(slots));
+    let queue = Mutex::new(Queue::new(slots, model.capacity));
     let shared = &queue;
     let tokenizer = Tokenizer::load();
     let encoder = &tokenizer;
@@ -227,7 +225,7 @@ fn worker(
                     ),
                     _ => {
                         let q = queue.lock().unwrap();
-                        ("text/plain; version=0.0.4",format!("rattle_capacity {}\nrattle_active {}\nrattle_pending {}\nrattle_completed_total {}\nrattle_generated_tokens_total {}\nrattle_aborted_total {}\n",q.results.len(),q.active,q.pending.len(),q.completed,q.generated,q.aborted))
+                        ("text/plain; version=0.0.4",format!("rattle_capacity {}\nrattle_active {}\nrattle_pending {}\nrattle_completed_total {}\nrattle_generated_tokens_total {}\nrattle_aborted_total {}\nrattle_kv_pages {}\nrattle_kv_reserved {}\nrattle_kv_used {}\nrattle_kv_peak {}\nrattle_kv_rejected_total {}\n",q.results.len(),q.active,q.pending.len(),q.completed,q.generated,q.aborted,q.capacity,q.reserved,q.used,q.peak,q.rejected))
                     }
                 };
                 let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -237,8 +235,26 @@ fn worker(
         let mut peak = 0;
         let (status, body) = if let Some((ids, limit, streaming, chat)) = job {
             let n = ids.len();
+            // The last output is returned without a further forward pass.
+            let needed = (n + limit + 14) / 16;
+            {
+                let mut q = queue.lock().unwrap();
+                if needed > q.capacity - q.reserved {
+                    q.rejected += 1;
+                    let status = if needed > q.capacity {
+                        "413 Content Too Large"
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    drop(q);
+                    let body = r#"{"error":{"message":"Insufficient GPU KV pages"}}"#;
+                    let _ = write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                    continue;
+                }
+                q.reserved += needed;
+            }
             serial += 1;
-            if streaming && stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err(){continue;}
+            if streaming && stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err(){queue.lock().unwrap().reserved -= needed; continue;}
             {
                 let mut q = queue.lock().unwrap();
                 q.cancelled[lane] = false;

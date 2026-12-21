@@ -122,6 +122,9 @@ impl Model {
             };
             let end = (seq.position + budget).min(seq.ids.len());
             for pos in seq.position..end {
+                if pos % 16 == 0 {
+                    seq.pages.push(self.free.pop().unwrap());
+                }
                 let e = self.call("embed_tokens.weight", &[], D, seq.ids[pos]);
                 for _ in 0..4 {
                     h.extend_from_slice(&e);
@@ -144,10 +147,18 @@ impl Model {
             }
             let (x, g) = self.mix_rows(&format!("layers.{l}.attn_hyper_connection"), &h, false);
             for j in 0..owners.len() {
-                let state = &mut seqs[owners[j]].states[l];
+                let seq = &mut seqs[owners[j]];
+                let state = &mut seq.states[l];
                 let row = &x[j * D..j * D + D];
                 let y = if l % 4 == 3 {
-                    self.full(&format!("layers.{l}.self_attn"), row, state)
+                    self.full(
+                        &format!("layers.{l}.self_attn"),
+                        row,
+                        state,
+                        positions[j],
+                        &seq.pages,
+                        l / 4,
+                    )
                 } else {
                     self.linear(&format!("layers.{l}.linear_attn"), row, state)
                 };

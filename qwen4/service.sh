@@ -15,6 +15,7 @@ case ${1:-} in
             --setenv="MODEL=$(realpath "$MODEL")" \
             --setenv="CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}" \
             --setenv="QWEN_TP=${QWEN_TP:-2}" \
+            --setenv="QWEN_KV_MIB=${QWEN_KV_MIB:-1024}" \
             --setenv="QWEN_CACHE_MIB=${QWEN_CACHE_MIB:-3072}" \
             --setenv="QWEN_EXPERT_MIB=${QWEN_EXPERT_MIB:-16384}" \
             /bin/bash "$PWD/serve.sh" "$@"
