@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{argmax, exp, normalize, sig, silu, Model, Sequence, D, EOS, HC};
+use super::{argmax, exp, normalize, sig, Model, Sequence, D, EOS, HC};
 
-pub(super) const WIDTH: usize = 8;
+pub(super) const WIDTH: usize = 32;
 
 // Round FP32 accumulators to the checkpoint activation precision, ties to even.
 fn bf16(value: f32) -> f32 {
@@ -32,42 +32,21 @@ impl Model {
             D,
             true,
         );
-        let mut a = self.project_rows(&format!("{p}.input_mix_weight_down"), &z, HC, 256);
-        for v in &mut a {
-            *v = silu(*v / 4.0);
-        }
-        let b = self.project_rows(&format!("{p}.input_mix_weight_up"), &a, 256, HC);
-        let mut x = vec![0.0; h.len() / 4];
-        for i in 0..h.len() {
-            x[i / HC * D + i % D] += z[i] * sig(b[i]) / 4.0;
-        }
-        if last {
-            return (x, Vec::new());
-        }
-        let mut g = self.project_rows(&format!("{p}.block_inject_weight"), &z, HC, 4);
-        for v in &mut g {
-            *v = 2.0 * sig(*v / 4.0);
-        }
-        (x, g)
-    }
-
-    fn expert_rows(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
-        let width = x.len() / D;
-        let a = self.call(&format!("@gate:{p}"), x, 512 * width, width);
-        self.project_rows(&format!("{p}.down_proj"), &a, 512, D)
+        let width = h.len() / HC;
+        let n = width * D;
+        let count = if last { n } else { n + width * 4 };
+        let mut mixed = self.call(&format!("@mix:{p}"), &z, count, width);
+        let gates = mixed[n..].to_vec();
+        mixed.truncate(n);
+        (mixed, gates)
     }
 
     fn moe_rows(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
         let mut scores = self.project_rows(&format!("{p}.gate"), x, D, 256);
-        let mut y = self.expert_rows(&format!("{p}.shared_expert"), x);
-        let gates = self.project_rows(&format!("{p}.shared_expert_gate"), x, D, 1);
+        let width = x.len() / D;
         let mut routes = Vec::new();
         let mut sums = Vec::new();
-        for row in 0..gates.len() {
-            let g = sig(gates[row]);
-            for j in 0..D {
-                y[row * D + j] *= g;
-            }
+        for row in 0..width {
             let s = &mut scores[row * 256..row * 256 + 256];
             let max = s[argmax(s)];
             let mut sum = 0.0;
@@ -80,35 +59,15 @@ impl Model {
             }
             sums.push(sum);
         }
-        // Gather every row using an expert, then reduce in each row's original
-        // top-k order to preserve floating-point accumulation order.
-        let mut outputs = vec![0.0; routes.len() * D];
-        for expert in 0..256 {
-            let mut input = Vec::new();
-            let mut targets = Vec::new();
-            for j in 0..routes.len() {
-                if routes[j].0 == expert {
-                    let start = j / 8 * D;
-                    input.extend_from_slice(&x[start..start + D]);
-                    targets.push(j);
-                }
-            }
-            if targets.is_empty() {
-                continue;
-            }
-            let a = self.expert_rows(&format!("{p}.experts.{expert}"), &input);
-            for j in 0..targets.len() {
-                let at = targets[j] * D;
-                outputs[at..at + D].copy_from_slice(&a[j * D..j * D + D]);
-            }
+        // Send all selected routes together. The worker restores the original
+        // top-k order after gathering the two ranks' expert results.
+        let mut input = x.to_vec();
+        for (id, weight) in routes {
+            input.push(id as f32);
+            input.push(weight);
         }
-        for j in 0..routes.len() {
-            let row = j / 8;
-            for k in 0..D {
-                y[row * D + k] += outputs[j * D + k] * routes[j].1 / sums[row];
-            }
-        }
-        y
+        input.extend_from_slice(&sums);
+        self.call(&format!("@experts:{p}"), &input, x.len(), width)
     }
 
     // Each chunk owns at most WIDTH consecutive logical positions. A prompt

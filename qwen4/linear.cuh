@@ -89,3 +89,28 @@ __global__ void round_output(float *out) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   out[j] = round_bf(out[j]);
 }
+
+// The projection uses rounded activations. Preserve unrounded residuals
+// separately for the final weighted mean of the four streams.
+__global__ void mix_input(const float *z, float *x) {
+  unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+  x[j] = round_bf(z[j]);
+}
+__global__ void mix_low(float *low) {
+  unsigned j = blockIdx.x * 256 + threadIdx.x;
+  float v = round_bf(low[j]) * 0.25f;
+  low[j] = round_bf(v * logistic(v));
+}
+__global__ void mix_output(const float *z, const float *up, float *out) {
+  unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned base = (j / 2048) * 8192 + j % 2048;
+  float acc = 0;
+  for (int s = 0; s < 4; ++s) {
+    unsigned k = base + s * 2048;
+    acc = __fadd_rn(acc, __fmul_rn(z[k], logistic(round_bf(up[k]))) * 0.25f);
+  }
+  out[j] = acc;
+}
+__global__ void mix_inject(float *g) {
+  g[threadIdx.x] = 2.f * logistic(round_bf(g[threadIdx.x]) * 0.25f);
+}

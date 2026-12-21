@@ -14,7 +14,7 @@ def complete(country, padding=0):
 
 cold = [complete(country)[0] for country in (6124,14898)]
 with ThreadPoolExecutor(1) as pool:
-    long = pool.submit(complete,9338,24)
+    long = pool.submit(complete,9338,128)
     time.sleep(.25)
     for country, expected in zip((6124,14898),cold):
         result,width = complete(country)

@@ -4,9 +4,10 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
-constexpr unsigned Batch = 8;
+constexpr unsigned Batch = 32;
 #include "paged.cuh"
 #include "linear.cuh"
+#include "moe.cuh"
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -128,8 +129,8 @@ int main(int argc, char **argv) {
   require(pages && pages * PageTokens < (1u<<24));
   size_t slots=0;
   struct Device {
-    float *linear=nullptr;
-    map<unsigned,float*> params;
+    float *linear = nullptr;
+    map<unsigned, float *> params;
     float *kv = nullptr;
     char *arena = nullptr, *staging;
     float *dx, *dy, *ds;
@@ -141,7 +142,8 @@ int main(int argc, char **argv) {
   for (int i = 0; i < tp; i++) {
     check(cudaSetDevice(i));
     auto &d = devices[i];
-    check(cudaMalloc(&d.kv, pages * layers * PageTokens * KVStride * sizeof(float)));
+    check(cudaMalloc(&d.kv,
+                     pages * layers * PageTokens * KVStride * sizeof(float)));
     if (expert_capacity)
       check(cudaMalloc(&d.experts, expert_capacity));
     if (capacity)
@@ -151,6 +153,30 @@ int main(int argc, char **argv) {
     check(cudaMalloc(&d.dy, Batch * 248320 * 4));
     check(cudaMalloc(&d.ds, 1024 * 1024));
   }
+  // Reuse the bounded dense arena. A streamed matrix is consumed on
+  // the default stream before the next copy reuses staging.
+  auto dense = [&](Device &d, unsigned width, string id, int cols, int n,
+                   float *src, float *dst, bool combine = false) {
+    auto w = tensors.at(id);
+    require(w.type == "BF16" && w.rows == size_t(n) && w.cols == size_t(cols));
+    // Whole matrices and TP shards have different layouts.
+    id = "@whole:" + id;
+    char *ptr = d.staging;
+    auto it = d.resident.find(id);
+    if (it != d.resident.end())
+      ptr = it->second;
+    else {
+      size_t bytes = w.rows * w.cols * 2;
+      if (bytes <= capacity - d.used) {
+        ptr = d.arena + d.used;
+        d.used += bytes;
+        d.resident.emplace(id, ptr);
+      }
+      check(cudaMemcpy(ptr, w.p, bytes, cudaMemcpyHostToDevice));
+    }
+    mv<<<dim3(n, width), 256>>>(ptr, nullptr, src, dst, cols, combine);
+    check(cudaGetLastError());
+  };
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -171,6 +197,152 @@ int main(int argc, char **argv) {
             h[2] && h[2] <= Batch * 248320);
     string key(h[0], ' ');
     require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
+    if (key.rfind("@mix:", 0) == 0) {
+      string name = key.substr(5);
+      bool last = name == "hyper_connection_mixer";
+      unsigned width = h[3];
+      require(width && width <= Batch && h[1] == width * 8192 &&
+              h[2] == width * (last ? 2048 : 2052));
+      vector<float> input(h[1]), output(h[2]);
+      require(recv(client, input.data(), h[1] * 4, MSG_WAITALL) ==
+              ssize_t(h[1] * 4));
+      int rank = last ? 0 : int(stoul(name.substr(7)) % tp);
+      check(cudaSetDevice(rank));
+      auto &d = devices[rank];
+      float *z = d.dy, *low = z + h[1], *up = low + width * 256,
+            *out = up + h[1], *g = out + width * 2048;
+      check(cudaMemcpy(z, input.data(), h[1] * 4, cudaMemcpyHostToDevice));
+      mix_input<<<width * 32, 256>>>(z, d.dx);
+      dense(d, width, name + ".input_mix_weight_down.weight", 8192, 256, d.dx,
+            low);
+      mix_low<<<width, 256>>>(low);
+      dense(d, width, name + ".input_mix_weight_up.weight", 256, 8192, low, up);
+      mix_output<<<width * 8, 256>>>(z, up, out);
+      if (!last) {
+        dense(d, width, name + ".block_inject_weight.weight", 8192, 4, d.dx, g);
+        mix_inject<<<1, width * 4>>>(g);
+      }
+      check(cudaMemcpy(output.data(), out, h[2] * 4, cudaMemcpyDeviceToHost));
+      size_t left = h[2] * 4;
+      const char *data = reinterpret_cast<const char *>(output.data());
+      while (left) {
+        auto sent = send(client, data, left, MSG_NOSIGNAL);
+        require(sent > 0);
+        data += sent;
+        left -= sent;
+      }
+      continue;
+    }
+    if (key.rfind("@experts:", 0) == 0) {
+      const unsigned width = h[3], size = width * 2048;
+      require(width && width <= Batch &&
+              h[1] == size + width * (2 * TopK + 1) && h[2] == size);
+      vector<float> input(h[1]), result(width * TopK * 2048);
+      require(recv(client, input.data(), h[1] * 4, MSG_WAITALL) ==
+              ssize_t(h[1] * 4));
+      vector<float> shared(size);
+      float *y = shared.data(), *routes = input.data() + size,
+            *sums = routes + width * TopK * 2;
+      unsigned offset[Routes], counts[4] = {}, start[4] = {};
+      string prefix = key.substr(9) + ".experts.";
+      // Whole shared expert on one rank. Its input is also used by routed
+      // experts on that rank, so the activation transfer is shared.
+      int owner = stoul(key.substr(16)) % tp;
+      check(cudaSetDevice(owner));
+      auto &dev = devices[owner];
+      string baseName = key.substr(9) + ".shared_expert";
+      float *hidden = dev.dy, *rounded = hidden + width * 512,
+            *gate = rounded + size, *out = gate + width;
+      check(cudaMemcpy(dev.dx, input.data(), size * 4, cudaMemcpyHostToDevice));
+      dense(dev, width, baseName + ".gate_proj.weight", 2048, 512, dev.dx,
+            hidden);
+      dense(dev, width, baseName + ".up_proj.weight", 2048, 512, dev.dx, hidden,
+            true);
+      round_output<<<width * 2, 256>>>(hidden);
+      dense(dev, width, baseName + ".down_proj.weight", 512, 2048, hidden, out);
+      mix_input<<<width * 8, 256>>>(dev.dx, rounded);
+      dense(dev, width, baseName + "_gate.weight", 2048, 1, rounded, gate);
+      shared_output<<<width * 8, 256>>>(out, gate);
+      check(cudaMemcpy(y, out, size * 4, cudaMemcpyDeviceToHost));
+      unsigned total = 0;
+      for (int rank = 0; rank < tp; rank++) {
+        check(cudaSetDevice(rank));
+        auto &d = devices[rank];
+        RouteBatch batch{};
+        start[rank] = total;
+        size_t staged = 0;
+        for (unsigned j = 0; j < width * TopK; j++) {
+          float id = routes[j * 2];
+          require(id >= 0 && id < 256 && truncf(id) == id);
+          if (int(id) % tp != rank)
+            continue;
+          string name = prefix + to_string(unsigned(id));
+          auto found = d.resident.find(name);
+          char *base;
+          if (found != d.resident.end())
+            base = found->second;
+          else {
+            if (3 * Packed <= expert_capacity - d.expert_used) {
+              base = d.experts + d.expert_used;
+              d.expert_used += 3 * Packed;
+              d.resident.emplace(name, base);
+            } else {
+              require(staged + 3 * Packed <= 1024ull * 1024 * 1024);
+              base = d.staging + staged;
+              staged += 3 * Packed;
+            }
+            const char *parts[] = {".gate_proj.weight", ".up_proj.weight",
+                                   ".down_proj.weight"};
+            for (int k = 0; k < 3; k++) {
+              string part = name + parts[k];
+              auto w = tensors.at(part),
+                   scale = tensors.at(part + "_scale_inv");
+              require(w.type == "F8_E4M3" && w.rows == (k == 2 ? 2048 : 512) &&
+                      w.rows * w.cols == MatrixBytes && scale.type == "F32" &&
+                      scale.rows * 128 == w.rows && scale.cols * 128 == w.cols);
+              check(cudaMemcpy(base + k * Packed, w.p, MatrixBytes,
+                               cudaMemcpyHostToDevice));
+              check(cudaMemcpy(base + k * Packed + MatrixBytes, scale.p, 64 * 4,
+                               cudaMemcpyHostToDevice));
+            }
+          }
+          unsigned local = counts[rank]++;
+          batch.base[local] = base;
+          batch.row[local] = j / TopK;
+          offset[j] = total++ * 2048;
+        }
+        if (!counts[rank])
+          continue;
+        if (rank != owner)
+          check(
+              cudaMemcpy(d.dx, input.data(), size * 4, cudaMemcpyHostToDevice));
+        expert_gate<<<dim3(512, counts[rank]), 256>>>(batch, d.dx, d.ds);
+        expert_down<<<dim3(2048, counts[rank]), 256>>>(batch, d.ds, d.dy);
+        check(cudaGetLastError());
+      }
+      for (int rank = 0; rank < tp; rank++) {
+        if (!counts[rank])
+          continue;
+        check(cudaSetDevice(rank));
+        check(cudaMemcpy(result.data() + start[rank] * 2048, devices[rank].dy,
+                         counts[rank] * 2048 * 4, cudaMemcpyDeviceToHost));
+      }
+      for (unsigned j = 0; j < width * TopK; j++) {
+        unsigned row = j / TopK;
+        for (unsigned k = 0; k < 2048; k++)
+          y[row * 2048 + k] +=
+              result[offset[j] + k] * routes[j * 2 + 1] / sums[row];
+      }
+      size_t remaining = size * 4;
+      const char *data = reinterpret_cast<const char *>(y);
+      while (remaining) {
+        auto sent = send(client, data, remaining, MSG_NOSIGNAL);
+        require(sent > 0);
+        data += sent;
+        remaining -= sent;
+      }
+      continue;
+    }
     if (key == "@linear.init") {
       require(!slots && !h[1] && h[2] == 1 && h[3]);
       slots = h[3];
@@ -206,28 +378,8 @@ int main(int argc, char **argv) {
         rows.pos[r] = unsigned(pos);
       }
       string prefix = "layers." + to_string(layer) + ".linear_attn.";
-      // Reuse the bounded dense arena. A streamed matrix is consumed on
-      // the default stream before the next copy reuses staging.
       auto project = [&](string name, int cols, int n, float *src, float *dst) {
-        string id = prefix + name + ".weight";
-        auto w = tensors.at(id);
-        require(w.type == "BF16" && w.rows == size_t(n) &&
-                w.cols == size_t(cols));
-        char *ptr = d.staging;
-        auto it = d.resident.find(id);
-        if (it != d.resident.end())
-          ptr = it->second;
-        else {
-          size_t bytes = w.rows * w.cols * 2;
-          if (bytes <= capacity - d.used) {
-            ptr = d.arena + d.used;
-            d.used += bytes;
-            d.resident.emplace(id, ptr);
-          }
-          check(cudaMemcpy(ptr, w.p, bytes, cudaMemcpyHostToDevice));
-        }
-        mv<<<dim3(n, width), 256>>>(ptr, nullptr, src, dst, cols, false);
-        check(cudaGetLastError());
+        dense(d, width, prefix + name + ".weight", cols, n, src, dst);
       };
       auto &params = d.params[layer];
       if (!params) {
