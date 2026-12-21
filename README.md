@@ -35,13 +35,13 @@ The loopback server implements a narrow subset of the OpenAI completions format.
 
 ## Implementation
 
-- [engine.rt](engine.rt) loads the fixed checkpoint layout, executes RMSNorm, grouped-query attention with RoPE, SwiGLU and greedy decoding. Each cache stores per-layer keys and values. A new prompt keeps the exact matching prefix up to its penultimate token and recomputes the last position for logits.
+- [engine.rt](engine.rt) loads the fixed checkpoint layout, executes RMSNorm, grouped-query attention with RoPE, SwiGLU and greedy decoding. Each cache maps logical positions to independently allocated 16-token pages. Each page holds keys and values for all layers. Attention reads these pages directly in token order. A new prompt keeps the exact matching prefix up to its penultimate token and recomputes the last position for logits.
 - [tokenizer.rt](tokenizer.rt) loads the 512-piece vocabulary and performs score-based BPE with byte fallback.
-- [api.rt](api.rt) runs two CPU workers sharing immutable weights. Each request leases the idle KV buffer with the longest matching prefix and returns it after generation. Two buffers bound the KV storage to 1.25 MiB. Each worker processes one complete request at a time.
-- [test_engine.py](test_engine.py) uses the Python standard library for black-box tests. Stop the server first, then run `python3 test_engine.py -v`. Tests cover greedy text, prefix reuse versus fresh processes, context limits and concurrent HTTP requests.
+- [api.rt](api.rt) runs two CPU workers sharing immutable weights. Each request leases the idle cache with the longest matching prefix and returns it after generation. When a prefix shrinks, the cache keeps its last partial page and returns unused whole pages to a shared free list. Workers reuse those pages before allocating new ones. The two caches together need at most 64 pages (1.25 MiB of KV data). Each worker processes one complete request at a time.
+- [test_engine.py](test_engine.py) uses the Python standard library for black-box tests. Stop the server first, then run `python3 test_engine.py -v`. Tests cover greedy text, prefix reuse versus fresh processes, page recycling, context limits and concurrent HTTP requests.
 
 ## Limits and provenance
 
-This is an experimental CPU implementation for one checkpoint. It does not yet implement paged allocation, continuous batching, GPU kernels, Qwen4 or full vLLM compatibility. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
+This is an experimental CPU implementation for one checkpoint. It does not yet implement sharing live KV pages between sequences, continuous batching, GPU kernels, Qwen4 or full vLLM compatibility. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
 
 The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) are downloaded separately and checked against [pinned checksums](weights.sha256). The checkpoint format and expected greedy output follow [llama2.c](https://github.com/karpathy/llama2.c). No model weights are included. Project source is licensed under [Apache-2.0](LICENSE).

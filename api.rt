@@ -125,6 +125,7 @@ fn worker(
     weights: &[f32],
     tok: &Tokenizer,
     pool: &Mutex<Vec<Cache>>,
+    free: &Mutex<Vec<super::Page>>,
     lane: usize,
 ) {
     let mut serial = 0usize;
@@ -153,7 +154,7 @@ fn worker(
                 }
                 idle.swap_remove(best)
             };
-            let result = cache.generate_ids(weights, tok, &ids, limit);
+            let result = cache.generate_ids(weights, tok, &ids, limit, free);
             pool.lock().unwrap().push(cache);
             result
         });
@@ -186,9 +187,10 @@ fn worker(
 pub fn serve(weights: Vec<f32>, tok: Tokenizer) {
     let listener = TcpListener::bind("127.0.0.1:8036").unwrap();
     let other = listener.try_clone().unwrap();
+    let free = Mutex::new(Vec::new());
     let pool = Mutex::new(vec![Cache::new(), Cache::new()]);
     std::thread::scope(|scope| {
-        scope.spawn(|| worker(other, &weights, &tok, &pool, 1));
-        worker(listener, &weights, &tok, &pool, 0);
+        scope.spawn(|| worker(other, &weights, &tok, &pool, &free, 1));
+        worker(listener, &weights, &tok, &pool, &free, 0);
     });
 }

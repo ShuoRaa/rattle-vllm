@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
+use std::sync::Mutex;
 use std::io::{self, Write};
 
 const D: usize = 64;
@@ -77,18 +78,41 @@ fn rotate(row: &mut [f32], pos: usize) {
     }
 }
 
-struct Cache {
-    tokens: Vec<usize>,
+const PAGE: usize = 16;
+
+// Each page owns all layers for a run of logical token positions.
+struct Page {
     keys: Vec<f32>,
     values: Vec<f32>,
 }
 
-impl Cache {
+impl Page {
     fn new() -> Self {
         Self {
-            tokens: Vec::new(),
-            keys: vec![0.0; CTX * N * KV],
-            values: vec![0.0; CTX * N * KV],
+            keys: vec![0.0; PAGE * N * KV],
+            values: vec![0.0; PAGE * N * KV],
+        }
+    }
+}
+
+struct Cache {
+    tokens: Vec<usize>,
+    pages: Vec<Page>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self { tokens: Vec::new(), pages: Vec::new() }
+    }
+
+    fn rewind(&mut self, keep: usize, free: &Mutex<Vec<Page>>) {
+        self.tokens.truncate(keep);
+        let count = (keep + PAGE - 1) / PAGE;
+        if self.pages.len() > count {
+            let mut pool = free.lock().unwrap();
+            while self.pages.len() > count {
+                pool.push(self.pages.pop().unwrap());
+            }
         }
     }
 
@@ -98,10 +122,12 @@ impl Cache {
         let v = project(w, VALUE + layer * KV * D, x, KV);
         rotate(&mut q, pos);
         rotate(&mut k, pos);
-        let base = layer * CTX * KV;
-        let dest = base + pos * KV;
-        self.keys[dest..dest + KV].copy_from_slice(&k);
-        self.values[dest..dest + KV].copy_from_slice(&v);
+        let base = layer * PAGE * KV;
+        let dest = base + (pos % PAGE) * KV;
+        // Overwrite the current slot before reading it, even on recycled pages.
+        let page = &mut self.pages[pos / PAGE];
+        page.keys[dest..dest + KV].copy_from_slice(&k);
+        page.values[dest..dest + KV].copy_from_slice(&v);
         let mut result = vec![0.0f32; D];
         for h in 0..D / HEAD {
             let qi = h * HEAD;
@@ -109,8 +135,8 @@ impl Cache {
             let mut scores = Vec::new();
             let mut max = f32::NEG_INFINITY;
             for t in 0..pos + 1 {
-                let j = ki + t * KV;
-                let z = dot(&q[qi..qi + HEAD], &self.keys[j..j + HEAD]) / (HEAD as f32).sqrt();
+                let j = ki + (t % PAGE) * KV;
+                let z = dot(&q[qi..qi + HEAD], &self.pages[t / PAGE].keys[j..j + HEAD]) / (HEAD as f32).sqrt();
                 if z > max {
                     max = z;
                 }
@@ -121,7 +147,7 @@ impl Cache {
                 let p = ((scores[t] - max) as f64).exp() as f32;
                 sum += p;
                 for j in 0..HEAD {
-                    result[qi + j] += p * self.values[ki + t * KV + j];
+                    result[qi + j] += p * self.pages[t / PAGE].values[ki + (t % PAGE) * KV + j];
                 }
             }
             for j in 0..HEAD {
@@ -131,9 +157,13 @@ impl Cache {
         project(w, OUT + layer * D * D, &result, D)
     }
 
-    fn step(&mut self, w: &[f32], token: usize) -> usize {
+    fn step(&mut self, w: &[f32], token: usize, free: &Mutex<Vec<Page>>) -> usize {
         let pos = self.tokens.len();
         assert!(pos < CTX && token < V);
+        if pos % PAGE == 0 {
+            let recycled = free.lock().unwrap().pop();
+            self.pages.push(recycled.unwrap_or_else(Page::new));
+        }
         let mut x = w[token * D..token * D + D].to_vec();
         for l in 0..N {
             let a = self.attention(l, pos, w, &norm(w, ATTN + l * D, &x));
@@ -194,21 +224,22 @@ impl Cache {
         tok: &Tokenizer,
         ids: &[usize],
         limit: usize,
+        free: &Mutex<Vec<Page>>,
     ) -> Option<Completion> {
         if limit == 0 || limit > CTX || ids.len() + limit - 1 > CTX {
             return None;
         }
         let reused = self.common(ids);
-        self.tokens.truncate(reused);
+        self.rewind(reused, free);
         let mut next = 1;
         for &id in &ids[reused..] {
-            next = self.step(w, id);
+            next = self.step(w, id, free);
         }
         let mut output = Vec::new();
         while output.len() < limit && next != 1 && next != 2 {
             output.push(next);
             if output.len() < limit {
-                next = self.step(w, next);
+                next = self.step(w, next, free);
             }
         }
         Some(Completion {
@@ -227,6 +258,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
         return api::serve(w, tok);
     }
+    let free = Mutex::new(Vec::new());
     let mut cache = Cache::new();
     for line in io::stdin().lines() {
         let line = line.unwrap();
@@ -234,7 +266,7 @@ fn main() {
         let n = count.parse::<usize>().unwrap_or(0);
         if prompt.len() > 1024 {
             println!("error");
-        } else if let Some(c) = cache.generate_ids(&w, &tok, &tok.encode(prompt), n) {
+        } else if let Some(c) = cache.generate_ids(&w, &tok, &tok.encode(prompt), n, &free) {
             println!("{} {} {} {:?}", c.prompt, c.generated, c.reused, c.text);
         } else {
             println!("error");

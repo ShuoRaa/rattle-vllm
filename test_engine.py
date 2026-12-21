@@ -43,6 +43,21 @@ class EngineTest(unittest.TestCase):
         self.assertGreater(int(rows[1].split()[2]), 0)
         self.assertEqual(int(rows[-1].split()[2]), 4)
 
+    def test_page_recycling(self):
+        # BOS and the leading space precede one token per x.
+        lengths = [510, 15, 14, 16, 47, 31, 30, 32, 510]
+        requests = ["1 " + "x" * n for n in lengths]
+        rows = cli(*requests)
+        self.assertEqual(len(rows), len(requests))
+        previous = 0
+        for n, request, row in zip(lengths, requests, rows):
+            count, generated, cached, text = row.split(" ", 3)
+            self.assertEqual(int(count), n + 2)
+            self.assertEqual(int(cached), min(previous, n + 1))
+            self.assertEqual((generated, text), tuple(cli(request)[0].split(" ", 3)[1::2]))
+            previous = n + 2
+        self.assertEqual(cli("2 " + "x" * 510), ["error"])
+
     def test_bounds(self):
         self.assertEqual(cli("0", "513", "512 Once", "2 "+"x"*1025), ["error"]*4)
 
@@ -63,7 +78,7 @@ class EngineTest(unittest.TestCase):
             self.assertEqual(a["choices"][0]["text"],", there was a little girl named Lily")
             b = post("Once upon a time",10)
             self.assertEqual(b["usage"]["prompt_tokens_details"]["cached_tokens"],4)
-            prompts = ['The little dog', 'He said "hello"', 'Lily', 'A cat']*4
+            prompts = ['The little dog', 'He said "hello"', 'Lily', 'A cat', 'x'*79, 'y'*48]*4
             with ThreadPoolExecutor(4) as pool:
                 got = list(pool.map(post,prompts))
             for prompt, row in zip(prompts,got):
