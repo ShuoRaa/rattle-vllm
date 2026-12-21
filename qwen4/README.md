@@ -1,4 +1,4 @@
-# Qwen4 short-context reference
+# Qwen4 FP8 text reference
 
 This standalone experiment supports token IDs from the [Qwen4-35B-A3B-FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8). Use a trusted local snapshot with the original 128 PLE shards, 128×128 expert scales and tiktoken.model. The tensor index is tied to the snapshot. Rebuild it if any file changes.
 
@@ -15,8 +15,21 @@ For one request start `./matrix "$MODEL" tensors.idx` and wait for `ready`. In a
 
 Rattle evaluates all 40 text layers, including four residual streams, n-gram embeddings, recurrent gated delta attention, dense causal attention for short sequences and eight routed experts plus a shared expert. The helper maps checkpoint files, reads rows and performs BF16 and block-scaled FP8 matrix-vector products with FP32 accumulation. Python prepares the index and drives tests. Neither inference executable loads vLLM, Transformers or PyTorch.
 
-The implementation follows the model configuration and equations in the Apache-2.0 [Transformers Qwen4 implementation](https://github.com/huggingface/transformers/tree/main/src/transformers/models/qwen4_exp). It hardcodes the observed PLE parameters. Activations use FP32. The 128-position limit keeps full attention within the checkpoint's sparse index budget. No long-context selection, multimodal input, chat formatting, HTTP scheduling or speculative decoding is provided here. The three factual completions are smoke checks only. Logit parity and production reliability remain unverified.
+The implementation follows the model configuration and equations in the Apache-2.0 [Transformers Qwen4 implementation](https://github.com/huggingface/transformers/tree/main/src/transformers/models/qwen4_exp). It hardcodes the observed PLE parameters. Activations use FP32. The context check uses the checkpoint limit of 1,048,576 evaluated positions. The indexer pools four keys per block and selects up to 512 blocks plus the unfinished tail. Run `./qwen --test-index` for a synthetic 2,055-position selection check. A 129-token real prompt returned the expected next token on RTX 5090. Longer inputs, including full context, have not been validated end to end. The CPU retains attention history, and compute time and host memory grow with sequence length. Multimodal input, chat formatting and speculative decoding are unsupported. The three factual completions are smoke checks only. Logit parity and production reliability remain unverified.
 
 The helper reserves 6144 MiB for frequently used BF16 matrices and 1 GiB of staging space in addition to runtime overhead. Set `QWEN_CACHE_MIB=0` before starting the helper to stream all matrices. FP8 expert weights are streamed on demand. On one RTX 5090, two runs of `./qwen 3 760 6511 314 9338 369` took 3.002 and 3.663 seconds with caching disabled and 2.179 and 2.191 seconds with caching enabled. Each run started with a fresh helper, measured after readiness, and produced IDs 11751, 13, 561. These short runs include cache population and do not measure steady-state throughput.
 
 For local row parallelism, set `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072` before the test or helper command. Cache limits apply per device. Large projections split across devices where each shard contains whole 128-row tiles. Small projections stay on the first device. Each rank receives the same activation, and the host gathers disjoint output rows in order. This single-process implementation uses no NCCL. The three smoke prompts passed with two RTX 5090s. Four-way partitioning is experimental and unverified. No speedup is assumed.
+
+## Local EvalScope test
+
+Run `python3 vocab.py "$MODEL"` once to prepare byte decoding. Start `CUDA_VISIBLE_DEVICES=0,1 QWEN_TP=2 QWEN_CACHE_MIB=3072 ./matrix "$MODEL" tensors.idx`, wait for readiness and run `./qwen --serve` in another terminal. The helper stays connected across requests. The endpoint accepts greedy, non-streaming token-ID completions only.
+
+```sh
+curl -sS http://127.0.0.1:18039/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-FP8","prompt":[760,6511,314,9338,369],"max_tokens":2}'
+./perf.sh
+```
+
+Run the script on the same host with EvalScope available to Python. Set `PYTHON` and `PYTHONPATH` for a source installation. It measures client concurrency 1, 2 and 4 with five input and two output tokens. The server processes one request at a time. Concurrent clients queue in the socket backlog. Non-streaming latency includes the entire response. The workload is a smoke benchmark, with no sustained-load or streaming latency claim.

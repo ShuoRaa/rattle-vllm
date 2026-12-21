@@ -140,6 +140,8 @@ fn argmax(x: &[f32]) -> usize {
 struct State {
     conv: Vec<Vec<f32>>,
     mem: Vec<f32>,
+    pool: Vec<f32>,
+    blocks: Vec<Vec<f32>>,
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
 }
@@ -224,8 +226,41 @@ fn rotate(x: &mut [f32], pos: usize) {
     }
 }
 impl Model {
+    // Retain pooled index keys at four-token granularity. Incomplete blocks
+    // stay visible even after the 2048-token selection budget is exhausted.
+    fn visible(&mut self, p: &str, x: &[f32], s: &mut State, pos: usize) -> Vec<usize> {
+        let mut qk = self.mv(&format!("{p}.indexer.index_qk_proj"), x, 640);
+        for i in 0..128 {
+            s.pool[i] += qk[512 + i] * 0.25;
+        }
+        if pos % 4 == 3 {
+            let mut k = std::mem::replace(&mut s.pool, vec![0.0; 128]);
+            normalize(
+                &mut k,
+                &self.get(&format!("{p}.indexer.k_layernorm.weight"), 128),
+                128,
+                true,
+            );
+            rotate(&mut k, pos - 3);
+            s.blocks.push(k);
+        }
+        if s.blocks.len() <= 512 {
+            return (0..pos + 1).collect();
+        }
+        normalize(
+            &mut qk[..512],
+            &self.get(&format!("{p}.indexer.q_layernorm.weight"), 128),
+            128,
+            true,
+        );
+        for h in 0..4 {
+            rotate(&mut qk[h * 128..h * 128 + 128], pos);
+        }
+        select_blocks(&s.blocks, &qk[..512], pos + 1)
+    }
     fn full(&mut self, p: &str, x: &[f32], s: &mut State) -> Vec<f32> {
         let pos = s.keys.len();
+        let visible = self.visible(p, x, s, pos);
         let mut q = self.mv(&format!("{p}.q_proj"), x, 8192);
         let mut k = self.mv(&format!("{p}.k_proj"), x, 512);
         let v = self.mv(&format!("{p}.v_proj"), x, 512);
@@ -249,7 +284,8 @@ impl Model {
             normalize(query, &qw, 256, true);
             rotate(query, pos);
             let mut scores = Vec::new();
-            for row in &s.keys {
+            for &t in &visible {
+                let row = &s.keys[t];
                 scores.push(dot(query, &row[key..key + 256]) / 16.0);
             }
             let max = scores[argmax(&scores)];
@@ -258,7 +294,7 @@ impl Model {
                 let a = exp(scores[j] - max);
                 sum += a;
                 for i in 0..256 {
-                    y[h * 256 + i] += a * s.values[j][key + i];
+                    y[h * 256 + i] += a * s.values[visible[j]][key + i];
                 }
             }
             for i in 0..256 {
@@ -395,25 +431,77 @@ impl Model {
         best
     }
 }
+const MAX_POSITIONS: usize = 1048576;
+fn select_blocks(blocks: &[Vec<f32>], q: &[f32], len: usize) -> Vec<usize> {
+    let mut scores = Vec::new();
+    for k in blocks {
+        let mut score = 0.0f32;
+        for h in 0..4 {
+            score += dot(&q[h * 128..h * 128 + 128], k).max(0.0);
+        }
+        scores.push(score);
+    }
+    let mut ranked: Vec<usize> = (0..blocks.len()).collect();
+    ranked.sort_unstable_by(|a, b| scores[*b].partial_cmp(&scores[*a]).unwrap().then(a.cmp(b)));
+    ranked.truncate(512);
+    ranked.sort_unstable();
+    let mut result = Vec::new();
+    for b in ranked {
+        for i in 0..4 {
+            result.push(b * 4 + i);
+        }
+    }
+    for i in blocks.len() * 4..len {
+        result.push(i);
+    }
+    result
+}
+mod server;
 fn main() {
     let mut args = std::env::args().skip(1);
-    let count = args.next().unwrap().parse::<usize>().unwrap();
+    let first = args.next().unwrap();
+    if first == "--serve" {
+        return server::run();
+    }
+    if first == "--test-index" {
+        server::check_requests();
+        let mut blocks = Vec::new();
+        for i in 0..513 {
+            blocks.push(vec![i as f32; 128]);
+        }
+        let selection = select_blocks(&blocks, &vec![1.0; 512], 2055);
+        assert_eq!(selection, (4..2055).collect::<Vec<usize>>());
+        return;
+    }
+    let count = first.parse::<usize>().unwrap();
     let mut ids = Vec::new();
     for arg in args {
         let id = arg.parse::<usize>().unwrap();
         assert!(id < 248320);
         ids.push(id);
     }
-    assert!(!ids.is_empty() && count > 0 && count <= 128 && ids.len() + count - 1 <= 128);
+    assert!(
+        !ids.is_empty()
+            && count > 0
+            && count <= MAX_POSITIONS
+            && ids.len() <= MAX_POSITIONS - count + 1
+    );
     let mut m = Model {
         io: TcpStream::connect("127.0.0.1:18038").unwrap(),
     };
+    generate(&mut m, ids, count, true);
+}
+
+fn generate(m: &mut Model, mut ids: Vec<usize>, count: usize, print_ids: bool) -> Vec<usize> {
+    let mut output = Vec::new();
     let mut history = Vec::new();
     let mut states = Vec::new();
     for _ in 0..40 {
         states.push(State {
             conv: Vec::new(),
             mem: Vec::new(),
+            pool: vec![0.0; 128],
+            blocks: Vec::new(),
             keys: Vec::new(),
             values: Vec::new(),
         });
@@ -422,12 +510,16 @@ fn main() {
     for n in 1..prompt + count {
         let token = m.step(&ids[..n], &mut states, &mut history, n >= prompt);
         if n >= prompt {
-            println!("{token}");
-            std::io::stdout().flush().unwrap();
+            if print_ids {
+                println!("{token}");
+                std::io::stdout().flush().unwrap();
+            }
+            output.push(token);
             if token == EOS || token == 248046 {
                 break;
             }
             ids.push(token);
         }
     }
+    output
 }

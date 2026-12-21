@@ -10,3 +10,4 @@ __pycache__/
 /qwen4/matrix
 /qwen4/tensors.idx
 /dist/
+/qwen4/eval-results.*/

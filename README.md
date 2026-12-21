@@ -2,7 +2,7 @@
 
 A small, independent inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
 
-A separate [Qwen4 FP8 token-ID experiment](qwen4/README.md) runs short text requests on a single CUDA device. The instructions below cover Stories260K.
+A separate [Qwen4 FP8 token-ID experiment](qwen4/README.md) supports a local token-ID completions endpoint, single- or multi-GPU projections and an EvalScope workload. The instructions below cover Stories260K.
 
 ## Run locally
 
@@ -62,7 +62,7 @@ The loopback server implements a narrow subset of the OpenAI completions format.
 
 ## Limits and provenance
 
-The HTTP server is experimental and supports Stories260K only. Full vLLM compatibility remains out of scope for this build. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
+The root HTTP server supports Stories260K. The Qwen4 experiment uses a separate server. Full vLLM compatibility remains out of scope for this build. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
 
 The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) are downloaded separately and checked against [pinned checksums](weights.sha256). The checkpoint format and expected greedy output follow [llama2.c](https://github.com/karpathy/llama2.c). No model weights are included. Project source is licensed under [Apache-2.0](LICENSE).
 
