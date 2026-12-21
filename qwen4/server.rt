@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Local non-streaming token-ID completions for inference benchmarking.
+//! Local token-ID completions for inference benchmarking.
 use super::scheduler::Queue;
 use super::{Model, MAX_POSITIONS};
 use std::io::{Read, Write};
@@ -7,8 +7,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
 
-fn parse(body: &str) -> Option<(Vec<usize>, usize)> {
+fn parse(body: &str) -> Option<(Vec<usize>, usize, bool)> {
     let mut s = body.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut streaming = None;
     let mut prompt = None;
     let mut count = None;
     loop {
@@ -26,13 +27,22 @@ fn parse(body: &str) -> Option<(Vec<usize>, usize)> {
             }
             prompt = Some(ids);
             s = tail;
+        } else if name.trim() == "\"stream_options\"" {
+            let (options, tail) = s.strip_prefix('{')?.split_once('}')?;
+            let (k, v) = options.split_once(':')?;
+            if k.trim() != "\"include_usage\"" || v.trim() != "true" {
+                return None;
+            }
+            s = tail;
         } else {
             let end = s.find(',').unwrap_or(s.len());
             let value = s[..end].trim();
             match name.trim() {
                 "\"max_tokens\"" if count.is_none() => count = Some(value.parse::<usize>().ok()?),
                 "\"model\"" if value == "\"Qwen4-35B-A3B-FP8\"" => (),
-                "\"stream\"" if value == "false" => (),
+                "\"stream\"" if streaming.is_none() => {
+                    streaming = Some(value.parse::<bool>().ok()?)
+                }
                 "\"temperature\"" if value == "0" || value == "0.0" => (),
                 "\"n\"" if value == "1" => (),
                 _ => return None,
@@ -50,10 +60,10 @@ fn parse(body: &str) -> Option<(Vec<usize>, usize)> {
     if n == 0 || n > MAX_POSITIONS || ids.len() > MAX_POSITIONS - n + 1 {
         return None;
     }
-    Some((ids, n))
+    Some((ids, n, streaming.unwrap_or(false)))
 }
 
-fn request(stream: &mut TcpStream) -> Option<(Vec<usize>, usize)> {
+fn request(stream: &mut TcpStream) -> Option<(Vec<usize>, usize, bool)> {
     let mut buf = [0u8; 8192];
     let mut used = 0;
     let end = loop {
@@ -103,6 +113,9 @@ fn decode(tokens: &[usize], vocab: &[Vec<u8>]) -> String {
             bytes.extend_from_slice(&vocab[id]);
         }
     }
+    escape(&bytes)
+}
+fn escape(bytes: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(&bytes).chars() {
         match c {
@@ -159,11 +172,40 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
         let mut peak = 0;
-        let (status, body) = if let Some((ids, limit)) = request(&mut stream) {
+        let (status, body) = if let Some((ids, limit, streaming)) = request(&mut stream) {
             let n = ids.len();
-            queue.lock().unwrap().pending.push((lane, ids, limit));
+            serial += 1;
+            if streaming && stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err(){continue;}
+            {
+                let mut q = queue.lock().unwrap();
+                q.cancelled[lane] = false;
+                q.pending.push((lane, ids, limit));
+            }
+            let mut pending = Vec::new();
+            let mut failed = false;
             let (result, width) = loop {
-                let ready = queue.lock().unwrap().results[lane].take();
+                let (events, ready) = {
+                    let mut q = queue.lock().unwrap();
+                    (std::mem::take(&mut q.events[lane]), q.results[lane].take())
+                };
+                if streaming && !failed {
+                    for token in events {
+                        if token >= vocab.len() {
+                            continue;
+                        }
+                        pending.extend_from_slice(&vocab[token]);
+                        if std::str::from_utf8(&pending).is_err() {
+                            continue;
+                        }
+                        let text = escape(&pending);
+                        pending.clear();
+                        if write!(stream,"data: {{\"id\":\"cmpl-{lane}-{serial}\",\"object\":\"text_completion\",\"model\":\"Qwen4-35B-A3B-FP8\",\"choices\":[{{\"index\":0,\"text\":\"{text}\",\"finish_reason\":null}}]}}\n\n").is_err(){
+                            failed=true;
+                            queue.lock().unwrap().cancelled[lane]=true;
+                            break;
+                        }
+                    }
+                }
                 if let Some(result) = ready {
                     break result;
                 }
@@ -171,14 +213,22 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
             };
             peak = width;
             let m = result.len();
-            let text = decode(&result, vocab);
+
             let total = n + m;
-            serial += 1;
+
             let reason = if result.last() == Some(&248046) || result.last() == Some(&248044) {
                 "stop"
             } else {
                 "length"
             };
+            if streaming {
+                if !failed {
+                    let tail = escape(&pending);
+                    let _=write!(stream,"data: {{\"id\":\"cmpl-{lane}-{serial}\",\"object\":\"text_completion\",\"model\":\"Qwen4-35B-A3B-FP8\",\"choices\":[{{\"index\":0,\"text\":\"{tail}\",\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":{n},\"completion_tokens\":{m},\"total_tokens\":{total}}}}}\n\ndata: [DONE]\n\n");
+                }
+                continue;
+            }
+            let text = decode(&result, vocab);
             (
                 "200 OK",
                 format!(
@@ -188,9 +238,7 @@ fn worker(listener: TcpListener, vocab: &[Vec<u8>], queue: &Mutex<Queue>, lane: 
         } else {
             (
                 "400 Bad Request",
-                String::from(
-                    r#"{"error":{"message":"Expected non-streaming token-ID completion"}}"#,
-                ),
+                String::from(r#"{"error":{"message":"Expected token-ID completion"}}"#),
             )
         };
         let _=write!(stream,"HTTP/1.1 {status}\r\nX-Rattle-Peak-Batch: {peak}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -202,6 +250,6 @@ pub(super) fn check_requests() {
     assert!(parse(r#"{"prompt":[1],"max_tokens":1048576}"#).is_some());
     assert!(parse(r#"{"prompt":[]}"#).is_none());
     assert!(parse(r#"{"prompt":[248320]}"#).is_none());
-    assert!(parse(r#"{"prompt":[1],"stream":true}"#).is_none());
+    assert!(parse(r#"{"prompt":[1],"stream":true}"#).is_some());
     assert!(parse(r#"{"prompt":[1],"max_tokens":0}"#).is_none());
 }

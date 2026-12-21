@@ -38,3 +38,5 @@ The [reference commit](https://github.com/vllm-project/vllm/tree/5a02ff785caf242
 | entrypoints/openai/completion/serving.py | Non-streaming token IDs | Measure streaming TTFT and cancellation |
 
 The [interleaved Qwen4 run](qwen4-interleaved.json) uses the same prompts, ranks and request counts with four server slots. It passed 24/24 requests. At concurrency four, output throughput was 1.17 tokens/s and mean latency was 6.68 s. This small run does not establish a speedup. The separate scheduler test verifies that two short completions can finish while a longer prompt is still active.
+
+The [streaming run](qwen4-stream.json) used `STREAM=1 qwen4/perf.sh` on the same two devices. All 24 completions succeeded. Mean TTFT was 1.37, 2.68 and 5.31 seconds at concurrency 1, 2 and 4. Throughput stayed near 1.2 output tokens/s. Each two-token response gives only one inter-token interval. These results measure Rattle alone.

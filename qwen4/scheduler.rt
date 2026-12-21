@@ -6,16 +6,22 @@ use std::time::Duration;
 // Socket workers own their response slots. Only the scheduler touches KV state.
 pub(super) struct Queue {
     pub(super) pending: Vec<(usize, Vec<usize>, usize)>,
+    pub(super) events: Vec<Vec<usize>>,
+    pub(super) cancelled: Vec<bool>,
     pub(super) results: Vec<Option<(Vec<usize>, usize)>>,
 }
 impl Queue {
     pub(super) fn new(slots: usize) -> Self {
+        let mut events = Vec::new();
         let mut results = Vec::new();
         for _ in 0..slots {
             results.push(None);
+            events.push(Vec::new());
         }
         Self {
             pending: Vec::new(),
+            events,
+            cancelled: vec![false; slots],
             results,
         }
     }
@@ -47,7 +53,14 @@ pub(super) fn run(model: &mut Model, queue: &Mutex<Queue>) {
         }
         let mut i = 0;
         while i < active.len() {
-            if active[i].seq.advance(model) {
+            let lane = active[i].lane;
+            let cancelled = queue.lock().unwrap().cancelled[lane];
+            let before = active[i].seq.ids.len();
+            let done = cancelled || active[i].seq.advance(model);
+            if active[i].seq.ids.len() > before {
+                queue.lock().unwrap().events[lane].push(active[i].seq.ids[before]);
+            }
+            if done {
                 let job = active.remove(i);
                 let tokens = job.seq.ids[job.seq.prompt..].to_vec();
                 queue.lock().unwrap().results[job.lane] = Some((tokens, job.peak));
