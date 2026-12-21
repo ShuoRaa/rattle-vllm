@@ -71,3 +71,5 @@ The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/
 Run `./deploy/package.sh --cuda` from a prepared Linux checkout to build an archive under `dist/`. Omit `--cuda` for a CPU-only package. The bundle excludes model weights and the experimental Qwen4 executable. On the target machine, verify the archive checksum, extract it and enter the extracted folder. Run `sha256sum -c SHA256SUMS`, then `./fetch.sh` or supply both weights and run `sha256sum -c weights.sha256`. Launch `./engine --serve` from this directory. Python is only required for the optional tests.
 
 The included Dockerfile packages the static CPU executable. From the extracted directory run `docker build -t rattle-stories .` then `docker run --rm --read-only --network host -v "$PWD:/model:ro" rattle-stories` on Linux. The service binds to host loopback. Give the container user read access to both model files. This local deployment has no authentication or TLS.
+
+See the [CPU compiler comparison](benchmarks/README.md) for build times and request latency with Rattle and rustc.
