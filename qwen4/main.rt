@@ -75,9 +75,6 @@ impl Model {
         }
         y
     }
-    fn mv(&mut self, k: &str, x: &[f32], n: usize) -> Vec<f32> {
-        self.call(&format!("{k}.weight"), x, n, 0)
-    }
     fn get(&mut self, k: &str, n: usize) -> Vec<f32> {
         if let Some(w) = self.weights.get(k) {
             assert_eq!(w.len(), n);
@@ -199,7 +196,7 @@ impl Model {
         // Sparse selection can omit the block containing the write.
         input.push((pages[pos / 16] * 16 + pos % 16) as f32);
     }
-    fn ple(&mut self, h: &mut [f32], ids: &[usize], history: &mut Vec<Vec<f32>>) {
+    fn ple_indices(ids: &[usize], indices: &mut Vec<f32>) {
         let sizes = [
             10000019usize,
             10000079,
@@ -226,7 +223,6 @@ impl Model {
             EOS
         };
         let mut hash = (ids[n - 1] * 23703573157769) ^ (prev * 20109073645365);
-        let mut embedding = Vec::new();
         let mut offset = 0;
         for i in 0..16 {
             if i == 8 {
@@ -234,17 +230,12 @@ impl Model {
             }
             let row = offset + hash % sizes[i];
             offset += sizes[i];
-            let shard = row / 1250028;
-            let part = self.call(
-                &format!("layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"),
-                &[],
-                128,
-                row % 1250028,
-            );
-            embedding.extend_from_slice(&part);
+            // The absolute address exceeds exact FP32 integer range.
+            indices.push((row / 1250028) as f32);
+            indices.push((row % 1250028) as f32);
         }
-        let mut k = self.mv("layers.1.ple.key_proj", &embedding, HC);
-        let v = self.mv("layers.1.ple.value_proj", &embedding, D);
+    }
+    fn ple(&mut self, h: &mut [f32], mut k: Vec<f32>, v: &[f32], history: &mut Vec<Vec<f32>>) {
         let mut q = h.to_vec();
         normalize(
             &mut k,

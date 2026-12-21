@@ -89,3 +89,5 @@ Rattle assigns a stable request lane and passes its position with each activatio
 Rebuild both programs together. With the API stopped, start a fresh matrix worker from this directory and run `python3 test_linear.py` in a second terminal. The test owns the worker connection and checks exact equality across chunk sizes, interleaved lanes and reuse after a dirty sequence. The worker exits when the test disconnects.
 
 Run `python3 test_moe.py` with a fresh worker to compare grouped and individual expert projections. Repeat with both cache budgets set to zero to exercise staging. The worker exits after each test.
+
+Rattle computes all n-gram indices for each chunk and sends the shard IDs and row offsets in one request. The worker gathers FP8 features and batches key and value projections. Run `python3 test_ple.py` against a fresh worker to compare with individual reads on all 128 shards.

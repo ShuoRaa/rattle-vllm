@@ -197,6 +197,47 @@ int main(int argc, char **argv) {
             h[2] && h[2] <= Batch * 248320);
     string key(h[0], ' ');
     require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
+    if (key == "@ple.rows") {
+      const unsigned width = h[3];
+      require(width && width <= Batch && h[1] == width * 32 &&
+              h[2] == width * (8192 + 2048));
+      vector<float> indices(h[1]), embedding(width * 2048), output(h[2]);
+      require(recv(client, indices.data(), h[1] * 4, MSG_WAITALL) ==
+              ssize_t(h[1] * 4));
+      const string prefix = "layers.1.ple.ple_embedding.ngram_embedding.";
+      const auto scale = tensors.at(prefix + "weight_scale");
+      require(scale.type == "BF16" && scale.rows * scale.cols == 1);
+      float factor = bf(scale.p);
+      for (unsigned j = 0; j < width * 16; ++j) {
+        float shard = indices[j * 2], row = indices[j * 2 + 1];
+        require(shard >= 0 && shard < 128 && truncf(shard) == shard);
+        const auto w = tensors.at(prefix + "shard_" +
+                                  to_string(unsigned(shard)) + ".weight");
+        require(w.type == "F8_E4M3" && w.cols == 128 && row >= 0 &&
+                row < w.rows && truncf(row) == row);
+        auto src =
+            reinterpret_cast<const __nv_fp8_e4m3 *>(w.p) + size_t(row) * 128;
+        for (unsigned k = 0; k < 128; ++k)
+          embedding[j * 128 + k] = float(src[k]) * factor;
+      }
+      check(cudaSetDevice(0));
+      auto &d = devices[0];
+      check(cudaMemcpy(d.dx, embedding.data(), width * 2048 * 4,
+                       cudaMemcpyHostToDevice));
+      dense(d, width, "layers.1.ple.key_proj.weight", 2048, 8192, d.dx, d.dy);
+      dense(d, width, "layers.1.ple.value_proj.weight", 2048, 2048, d.dx,
+            d.dy + width * 8192);
+      check(cudaMemcpy(output.data(), d.dy, h[2] * 4, cudaMemcpyDeviceToHost));
+      size_t left = h[2] * 4;
+      const char *data = reinterpret_cast<const char *>(output.data());
+      while (left) {
+        auto sent = send(client, data, left, MSG_NOSIGNAL);
+        require(sent > 0);
+        data += sent;
+        left -= sent;
+      }
+      continue;
+    }
     if (key.rfind("@mix:", 0) == 0) {
       string name = key.substr(5);
       bool last = name == "hyper_connection_mixer";

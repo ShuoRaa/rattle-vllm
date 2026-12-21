@@ -106,11 +106,19 @@ impl Model {
         }
         for l in 0..40 {
             if l == 1 {
+                let mut indices = Vec::new();
+                let width = owners.len();
+                for j in 0..width {
+                    Self::ple_indices(&seqs[owners[j]].ids[..positions[j] + 1], &mut indices);
+                }
+                let projected = self.call("@ple.rows", &indices, width * (HC + D), width);
+                let values = &projected[width * HC..];
                 for j in 0..owners.len() {
                     let seq = &mut seqs[owners[j]];
                     self.ple(
                         &mut h[j * HC..j * HC + HC],
-                        &seq.ids[..positions[j] + 1],
+                        projected[j * HC..(j + 1) * HC].to_vec(),
+                        &values[j * D..(j + 1) * D],
                         &mut seq.history,
                     );
                 }
