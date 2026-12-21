@@ -64,3 +64,9 @@ From a checkout with a built `qwen4/matrix` and matching `qwen4/tensors.idx`, st
 | Host executable size | 532,656 bytes | 4,780,032 bytes |
 
 All twelve runs produced 11751, 13, 561. Each run starts a fresh instance of the same CUDA helper before timing the CLI. Measurements include first-use weight transfers and exclude helper initialization. Rattle had lower medians in this workload, but one request took 3.14 seconds. These same-source trials do not measure steady-state throughput, identify a causal language advantage or substitute for an independent vLLM baseline.
+
+### GPU paging measurements
+
+Run `STREAM=1 bash qwen4/perf.sh` followed by `bash benchmarks/long-eval.sh` with the EvalScope interpreter in `PYTHON`. Select port 18039 for Rattle or 18040 for the isolated upstream process. The long input contains 1,019 copies of token 220 followed by the five-token France prompt. This synthetic input exercises attention length and says little about retrieval quality.
+
+On two RTX 5090s, the [paged run](paged-1k.json) took 76.6565 s with 61.497 s to first token, compared with 92.1094 s and 72.265 s in the [earlier run](qwen4-1k.json). Both generated 128 tokens. The change includes caching immutable vector weights and moving full attention to a GPU page pool. Each result is one request. The [short run](paged-short.json) completed 24 requests. At concurrency four it measured 4.20 output tokens/s, down from 4.46 in the earlier run.
