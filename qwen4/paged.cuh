@@ -6,8 +6,14 @@
 // The host supplies physical row numbers in causal order after QSA selection.
 constexpr unsigned PageTokens = 16, LayerCount = 10, KVStride = 1024;
 constexpr unsigned MaxVisible = 2051, QuerySize = 4096;
+struct RowOffsets {
+  unsigned start[Batch];
+};
 __global__ void paged_attention(const float *arena, const float *input,
-                                float *output, int count) {
+                                float *output, RowOffsets offsets) {
+  input += offsets.start[blockIdx.y];
+  int count = int(*input++);
+  output += blockIdx.y * QuerySize;
   __shared__ float score[MaxVisible], reduction[256];
   const int head = blockIdx.x, channel = threadIdx.x;
   const int offset = (head / 8) * 256;

@@ -123,17 +123,21 @@ fn conv(history: &mut Vec<Vec<f32>>, x: Vec<f32>, w: &[f32], d: usize) -> Vec<f3
     y
 }
 impl Model {
-    fn linear(&mut self, p: &str, x: &[f32], s: &mut State) -> Vec<f32> {
-        let qkv = self.mv(&format!("{p}.in_proj_qkv"), x, 8192);
+    fn linear(
+        &mut self,
+        p: &str,
+        s: &mut State,
+        qkv: Vec<f32>,
+        z: &[f32],
+        a: &[f32],
+        b: &[f32],
+    ) -> Vec<f32> {
         let mut t = conv(
             &mut s.conv,
             qkv,
             &self.get(&format!("{p}.conv1d.weight"), 32768),
             1,
         );
-        let z = self.mv(&format!("{p}.in_proj_z"), x, 4096);
-        let a = self.mv(&format!("{p}.in_proj_a"), x, 32);
-        let b = self.mv(&format!("{p}.in_proj_b"), x, 32);
         let dt = self.get(&format!("{p}.dt_bias"), 32);
         let log = self.get(&format!("{p}.A_log"), 32);
         if s.mem.is_empty() {
@@ -171,7 +175,7 @@ impl Model {
         for i in 0..4096 {
             y[i] *= sig(z[i]);
         }
-        self.mv(&format!("{p}.out_proj"), &y, D)
+        y
     }
 }
 fn rotate(x: &mut [f32], pos: usize) {
@@ -186,8 +190,7 @@ fn rotate(x: &mut [f32], pos: usize) {
 impl Model {
     // Retain pooled index keys at four-token granularity. Incomplete blocks
     // stay visible even after the 2048-token selection budget is exhausted.
-    fn visible(&mut self, p: &str, x: &[f32], s: &mut State, pos: usize) -> Vec<usize> {
-        let mut qk = self.mv(&format!("{p}.indexer.index_qk_proj"), x, 640);
+    fn visible(&mut self, p: &str, mut qk: Vec<f32>, s: &mut State, pos: usize) -> Vec<usize> {
         for i in 0..128 {
             s.pool[i] += qk[512 + i] * 0.25;
         }
@@ -216,19 +219,20 @@ impl Model {
         }
         select_blocks(&s.blocks, &qk[..512], pos + 1)
     }
-    fn full(
+    fn pack_attention(
         &mut self,
         p: &str,
-        x: &[f32],
         s: &mut State,
         pos: usize,
         pages: &[usize],
-        layer: usize,
-    ) -> Vec<f32> {
-        let visible = self.visible(p, x, s, pos);
-        let mut q = self.mv(&format!("{p}.q_proj"), x, 8192);
-        let mut k = self.mv(&format!("{p}.k_proj"), x, 512);
-        let v = self.mv(&format!("{p}.v_proj"), x, 512);
+        q: &mut [f32],
+        mut k: Vec<f32>,
+        v: &[f32],
+        qk: Vec<f32>,
+        input: &mut Vec<f32>,
+    ) {
+        let visible = self.visible(p, qk, s, pos);
+        input.push(visible.len() as f32);
         let qw = self.get(&format!("{p}.q_norm.weight"), 256);
         normalize(
             &mut k,
@@ -239,7 +243,6 @@ impl Model {
         for h in 0..2 {
             rotate(&mut k[h * 256..h * 256 + 256], pos);
         }
-        let mut input = Vec::new();
         for h in 0..16 {
             let query = &mut q[h * 512..h * 512 + 256];
             normalize(query, &qw, 256, true);
@@ -247,19 +250,12 @@ impl Model {
             input.extend_from_slice(query);
         }
         input.extend_from_slice(&k);
-        input.extend_from_slice(&v);
+        input.extend_from_slice(v);
         for t in visible {
             input.push((pages[t / 16] * 16 + t % 16) as f32);
         }
         // Sparse selection can omit the block containing the write.
         input.push((pages[pos / 16] * 16 + pos % 16) as f32);
-        let mut y = self.call("@kv.attention", &input, 4096, layer);
-        for h in 0..16 {
-            for i in 0..256 {
-                y[h * 256 + i] *= sig(q[h * 512 + 256 + i]);
-            }
-        }
-        self.mv(&format!("{p}.o_proj"), &y, D)
     }
     fn ple(&mut self, h: &mut [f32], ids: &[usize], history: &mut Vec<Vec<f32>>) {
         let sizes = [

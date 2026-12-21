@@ -3,11 +3,28 @@ use super::{argmax, exp, normalize, sig, silu, Model, Sequence, D, EOS, HC};
 
 pub(super) const WIDTH: usize = 8;
 
+// Round FP32 accumulators to the checkpoint activation precision, ties to even.
+fn bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
+}
+
 impl Model {
     fn project_rows(&mut self, key: &str, x: &[f32], cols: usize, rows: usize) -> Vec<f32> {
         let width = x.len() / cols;
         assert!(width > 0 && width <= WIDTH && x.len() == width * cols);
-        self.call(&format!("{key}.weight"), x, rows * width, width)
+        let mut input = x.to_vec();
+        for v in &mut input {
+            *v = bf16(*v);
+        }
+        let mut y = self.call(&format!("{key}.weight"), &input, rows * width, width);
+        if key == "lm_head" {
+            return y;
+        }
+        for v in &mut y {
+            *v = bf16(*v);
+        }
+        y
     }
 
     fn mix_rows(&mut self, p: &str, h: &[f32], last: bool) -> (Vec<f32>, Vec<f32>) {
@@ -38,11 +55,8 @@ impl Model {
     }
 
     fn expert_rows(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
-        let mut a = self.project_rows(&format!("{p}.gate_proj"), x, D, 512);
-        let b = self.project_rows(&format!("{p}.up_proj"), x, D, 512);
-        for j in 0..a.len() {
-            a[j] = silu(a[j]) * b[j];
-        }
+        let width = x.len() / D;
+        let a = self.call(&format!("@gate:{p}"), x, 512 * width, width);
         self.project_rows(&format!("{p}.down_proj"), &a, 512, D)
     }
 
@@ -146,25 +160,58 @@ impl Model {
                 }
             }
             let (x, g) = self.mix_rows(&format!("layers.{l}.attn_hyper_connection"), &h, false);
-            for j in 0..owners.len() {
-                let seq = &mut seqs[owners[j]];
-                let state = &mut seq.states[l];
-                let row = &x[j * D..j * D + D];
-                let y = if l % 4 == 3 {
-                    self.full(
-                        &format!("layers.{l}.self_attn"),
-                        row,
-                        state,
+            // Project the entire prefill chunk before touching sequence-local state.
+            let width = owners.len();
+            let y = if l % 4 == 3 {
+                let p = format!("layers.{l}.self_attn");
+                let mut q = self.project_rows(&format!("{p}.q_proj"), &x, D, 8192);
+                let k = self.project_rows(&format!("{p}.k_proj"), &x, D, 512);
+                let v = self.project_rows(&format!("{p}.v_proj"), &x, D, 512);
+                let qk = self.project_rows(&format!("{p}.indexer.index_qk_proj"), &x, D, 640);
+                let mut input = Vec::new();
+                for j in 0..width {
+                    let seq = &mut seqs[owners[j]];
+                    self.pack_attention(
+                        &p,
+                        &mut seq.states[l],
                         positions[j],
                         &seq.pages,
-                        l / 4,
-                    )
-                } else {
-                    self.linear(&format!("layers.{l}.linear_attn"), row, state)
-                };
-                for k in 0..HC {
-                    h[j * HC + k] += g[j * 4 + k / D] * y[k % D];
+                        &mut q[j * 8192..(j + 1) * 8192],
+                        k[j * 512..(j + 1) * 512].to_vec(),
+                        &v[j * 512..(j + 1) * 512],
+                        qk[j * 640..(j + 1) * 640].to_vec(),
+                        &mut input,
+                    );
                 }
+                let mut out = self.call("@kv.rows", &input, width * 4096, l / 4);
+                for h in 0..width * 16 {
+                    for i in 0..256 {
+                        out[h * 256 + i] *= sig(q[h * 512 + 256 + i]);
+                    }
+                }
+                self.project_rows(&format!("{p}.o_proj"), &out, 4096, D)
+            } else {
+                let p = format!("layers.{l}.linear_attn");
+                let qkv = self.project_rows(&format!("{p}.in_proj_qkv"), &x, D, 8192);
+                let z = self.project_rows(&format!("{p}.in_proj_z"), &x, D, 4096);
+                let a = self.project_rows(&format!("{p}.in_proj_a"), &x, D, 32);
+                let b = self.project_rows(&format!("{p}.in_proj_b"), &x, D, 32);
+                let mut out = Vec::new();
+                for j in 0..width {
+                    let state = &mut seqs[owners[j]].states[l];
+                    out.extend_from_slice(&self.linear(
+                        &p,
+                        state,
+                        qkv[j * 8192..(j + 1) * 8192].to_vec(),
+                        &z[j * 4096..(j + 1) * 4096],
+                        &a[j * 32..(j + 1) * 32],
+                        &b[j * 32..(j + 1) * 32],
+                    ));
+                }
+                self.project_rows(&format!("{p}.out_proj"), &out, 4096, D)
+            };
+            for k in 0..h.len() {
+                h[k] += g[k / D] * y[k / HC * D + k % D];
             }
             let (x, g) = self.mix_rows(&format!("layers.{l}.mlp_hyper_connection"), &h, false);
             let y = self.moe_rows(&format!("layers.{l}.mlp"), &x);

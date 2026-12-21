@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+constexpr unsigned Batch = 8;
 #include "paged.cuh"
 #include <fcntl.h>
 #include <fstream>
@@ -33,7 +34,7 @@ struct Mapping {
   size_t bytes;
 };
 __global__ void mv(const char *w, const float *scale, const float *x,
-                   float *out, int cols) {
+                   float *out, int cols, bool combine) {
   int r = blockIdx.x, t = threadIdx.x;
   x += blockIdx.y * cols;
   out += blockIdx.y * gridDim.x;
@@ -56,8 +57,15 @@ __global__ void mv(const char *w, const float *scale, const float *x,
       sums[t] += sums[t + step];
     __syncthreads();
   }
-  if (!t)
-    out[r] = sums[0];
+  if (!t) {
+    // The up projection consumes the gate left in this rank’s output buffer.
+    if (combine) {
+      float gate = out[r];
+      float sigmoid = 1.f / (1.f + float(exp(double(-gate))));
+      out[r] = gate * sigmoid * sums[0];
+    } else
+      out[r] = sums[0];
+  }
 }
 float bf(const char *p) {
   unsigned u = unsigned(*reinterpret_cast<const unsigned short *>(p)) << 16;
@@ -65,7 +73,7 @@ float bf(const char *p) {
   memcpy(&f, &u, 4);
   return f;
 }
-constexpr unsigned Batch = 8;
+
 int main(int argc, char **argv) {
   require(argc == 3);
   map<string, Mapping> files;
@@ -166,30 +174,40 @@ int main(int argc, char **argv) {
               sizeof(result));
       continue;
     }
-    if (key == "@kv.attention") {
-      unsigned layer = h[3];
-      require(layer < LayerCount && h[2] == QuerySize &&
-              h[1] > QuerySize + KVStride + 1 &&
-              h[1] <= QuerySize + KVStride + MaxVisible + 1);
-      const unsigned count = h[1] - QuerySize - KVStride - 1;
-      vector<float> input(h[1]), output(QuerySize);
+    if (key == "@kv.rows") {
+      unsigned layer = h[3], width = h[2] / QuerySize;
+      require(layer < LayerCount && width && width <= Batch &&
+              h[2] == width * QuerySize && h[1]);
+      vector<float> input(h[1]), output(h[2]);
       require(recv(client, input.data(), h[1] * 4, MSG_WAITALL) ==
               ssize_t(h[1] * 4));
-      for (unsigned i = QuerySize + KVStride; i < h[1]; i++)
-        require(input[i] >= 0 && input[i] < pages * PageTokens &&
-                truncf(input[i]) == input[i]);
       int rank = layer % tp;
       check(cudaSetDevice(rank));
       auto &d = devices[rank];
       auto *arena = d.kv + size_t(layer / tp) * pages * PageTokens * KVStride;
-      const size_t dest = size_t(input.back()) * KVStride;
       check(cudaMemcpy(d.dx, input.data(), h[1] * 4, cudaMemcpyHostToDevice));
-      check(cudaMemcpyAsync(arena + dest, d.dx + QuerySize, KVStride * 4,
-                            cudaMemcpyDeviceToDevice));
-      paged_attention<<<16, 256>>>(arena, d.dx, d.dy, count);
-      check(cudaMemcpy(output.data(), d.dy, QuerySize * 4,
-                       cudaMemcpyDeviceToHost));
-      size_t left = QuerySize * 4;
+      RowOffsets offsets{};
+      unsigned at = 0;
+      // Publish this chunk before reading it. Each causal list only names
+      // its own sequence's rows through the current position.
+      for (unsigned j = 0; j < width; j++) {
+        require(at < h[1] && input[at] >= 1 && input[at] <= MaxVisible &&
+                truncf(input[at]) == input[at]);
+        offsets.start[j] = at;
+        unsigned start = at + 1 + QuerySize;
+        at = start + KVStride + unsigned(input[at]) + 1;
+        require(at <= h[1]);
+        for (unsigned i = start + KVStride; i < at; i++)
+          require(input[i] >= 0 && input[i] < pages * PageTokens &&
+                  truncf(input[i]) == input[i]);
+        check(cudaMemcpyAsync(arena + size_t(input[at - 1]) * KVStride,
+                              d.dx + start, KVStride * 4,
+                              cudaMemcpyDeviceToDevice));
+      }
+      require(at == h[1]);
+      paged_attention<<<dim3(16, width), 256>>>(arena, d.dx, d.dy, offsets);
+      check(cudaMemcpy(output.data(), d.dy, h[2] * 4, cudaMemcpyDeviceToHost));
+      size_t left = h[2] * 4;
       const char *data = reinterpret_cast<const char *>(output.data());
       while (left) {
         auto sent = send(client, data, left, MSG_NOSIGNAL);
@@ -199,61 +217,83 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    bool fused = key.rfind("@gate:", 0) == 0;
+    string prefix = fused ? key.substr(6) : "";
+    if (fused)
+      key = prefix + ".gate_proj.weight";
     auto a = tensors.at(key);
     vector<float> x(h[1]), y(h[2]);
     if (!x.empty()) {
       unsigned width = h[3] ? h[3] : 1;
-      require(width <= Batch && a.rows * width == y.size() && a.cols * width == x.size());
+      require(width <= Batch && a.rows * width == y.size() &&
+              a.cols * width == x.size());
       require(recv(client, x.data(), x.size() * 4, MSG_WAITALL) ==
               ssize_t(x.size() * 4));
-      bool fp = a.type == "F8_E4M3";
-      size_t bytes = a.rows * a.cols * (fp ? 1 : 2);
-      require((fp || a.type == "BF16") && bytes <= 1024ull * 1024 * 1024);
-      // Finish on 128-row boundaries so FP8 scale tiles stay intact.
-      int parts = a.rows >= 512 && a.rows % (128 * tp) == 0 ? tp : 1;
-      size_t rows = a.rows / parts, chunk = bytes / parts;
-      for (int rank = 0; rank < parts; rank++) {
-        if (tp > 1)
-          check(cudaSetDevice(rank));
-        auto &d = devices[rank];
-        char *matrix = d.staging;
-        float *scale = nullptr;
-        auto cached = d.resident.find(key);
-        if (cached != d.resident.end()) {
-          matrix = cached->second;
-          if (fp) scale = reinterpret_cast<float *>(matrix + chunk);
-        } else {
-          if (fp) {
-            auto s = tensors.at(key + "_scale_inv");
-            require(s.type == "F32" && s.rows * 128 == a.rows &&
-                    s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
-            size_t scales = s.rows * s.cols * 4 / parts;
-            scale = d.ds;
-            if (chunk + scales <= expert_capacity - d.expert_used) {
-              matrix = d.experts + d.expert_used;
-              scale = reinterpret_cast<float *>(matrix + chunk);
-              d.expert_used += chunk + scales;
-              d.resident.emplace(key, matrix);
-            }
-            check(cudaMemcpy(scale, s.p + rank * scales, scales, cudaMemcpyHostToDevice));
-          } else if (chunk <= capacity - d.used) {
-            matrix = d.arena + d.used;
-            d.resident.emplace(key, matrix);
-            d.used += chunk;
-          }
-          check(cudaMemcpy(matrix, a.p + rank * chunk, chunk,
-                           cudaMemcpyHostToDevice));
+      size_t rows = 0;
+      int parts = 0;
+      for (int pass = 0; pass < (fused ? 2 : 1); pass++) {
+        if (pass) {
+          key = prefix + ".up_proj.weight";
+          auto up = tensors.at(key);
+          require(up.rows == a.rows && up.cols == a.cols);
+          a = up;
         }
-        check(cudaMemcpy(d.dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-        mv<<<dim3(rows, width), 256>>>(matrix, scale, d.dx, d.dy, a.cols);
-        check(cudaGetLastError());
+        bool fp = a.type == "F8_E4M3";
+        size_t bytes = a.rows * a.cols * (fp ? 1 : 2);
+        require((fp || a.type == "BF16") && bytes <= 1024ull * 1024 * 1024);
+        // Finish on 128-row boundaries so FP8 scale tiles stay intact.
+        parts = a.rows >= 512 && a.rows % (128 * tp) == 0 ? tp : 1;
+        rows = a.rows / parts;
+        size_t chunk = bytes / parts;
+        for (int rank = 0; rank < parts; rank++) {
+          if (tp > 1)
+            check(cudaSetDevice(rank));
+          auto &d = devices[rank];
+          char *matrix = d.staging;
+          float *scale = nullptr;
+          auto cached = d.resident.find(key);
+          if (cached != d.resident.end()) {
+            matrix = cached->second;
+            if (fp)
+              scale = reinterpret_cast<float *>(matrix + chunk);
+          } else {
+            if (fp) {
+              auto s = tensors.at(key + "_scale_inv");
+              require(s.type == "F32" && s.rows * 128 == a.rows &&
+                      s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
+              size_t scales = s.rows * s.cols * 4 / parts;
+              scale = d.ds;
+              if (chunk + scales <= expert_capacity - d.expert_used) {
+                matrix = d.experts + d.expert_used;
+                scale = reinterpret_cast<float *>(matrix + chunk);
+                d.expert_used += chunk + scales;
+                d.resident.emplace(key, matrix);
+              }
+              check(cudaMemcpy(scale, s.p + rank * scales, scales,
+                               cudaMemcpyHostToDevice));
+            } else if (chunk <= capacity - d.used) {
+              matrix = d.arena + d.used;
+              d.resident.emplace(key, matrix);
+              d.used += chunk;
+            }
+            check(cudaMemcpy(matrix, a.p + rank * chunk, chunk,
+                             cudaMemcpyHostToDevice));
+          }
+          if (!pass)
+            check(cudaMemcpy(d.dx, x.data(), x.size() * 4,
+                             cudaMemcpyHostToDevice));
+          mv<<<dim3(rows, width), 256>>>(matrix, scale, d.dx, d.dy, a.cols,
+                                         pass != 0);
+          check(cudaGetLastError());
+        }
       }
       for (int rank = 0; rank < parts; rank++) {
         if (tp > 1)
           check(cudaSetDevice(rank));
         check(cudaMemcpy2D(y.data() + rank * rows, a.rows * sizeof(float),
-                           devices[rank].dy, rows * sizeof(float), rows * sizeof(float),
-                           width, cudaMemcpyDeviceToHost));
+                           devices[rank].dy, rows * sizeof(float),
+                           rows * sizeof(float), width,
+                           cudaMemcpyDeviceToHost));
       }
     } else {
       size_t start = size_t(h[3]) * a.cols;
