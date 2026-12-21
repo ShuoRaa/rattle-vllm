@@ -196,7 +196,13 @@ fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
                     best = i;
                 }
             }
-            let cache = idle.swap_remove(best);
+            let mut cache = idle.swap_remove(best);
+            for seq in &batch {
+                let keep = seq.cache.common(&ids);
+                if keep > cache.common(&ids) {
+                    cache.fork_from(&seq.cache, keep, &mut free);
+                }
+            }
             batch.push(Sequence::new(cache, ids, limit, lane, &mut free));
         }
         if batch.is_empty() {

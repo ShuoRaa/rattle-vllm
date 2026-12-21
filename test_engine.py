@@ -86,12 +86,39 @@ class EngineTest(unittest.TestCase):
     def test_continuous_batch(self):
         with self.server(), ThreadPoolExecutor(1) as pool:
             long = pool.submit(post, "x" * 510, 1)
-            time.sleep(.01)
-            for prompt in ["Once", "Lily"]:
-                short = post(prompt, 1)
-                self.assertEqual(short["peak"], 2)
+            for _ in range(50):
+                if post("Once", 1)["peak"] == 2:
+                    break
                 self.assertFalse(long.done())
+            else:
+                self.fail("No overlapping batch observed")
+            self.assertEqual(post("Lily", 1)["peak"], 2)
+            self.assertFalse(long.done())
             self.assertEqual(long.result()["peak"], 2)
+
+    def test_live_prefix_fork(self):
+        parent = "x" * 460
+        branches = ["x" * 19 + "y", "x" * 30 + "z", "x" * 14 + "q"]
+        expected = [cli("8 " + p)[0].split(" ", 3)[3] for p in branches]
+        cold = cli("40 " + parent)[0].split(" ", 3)[3]
+        with self.server(), ThreadPoolExecutor(1) as pool:
+            long = pool.submit(post, parent, 40)
+            # Wait for the parent to prefill enough tokens to fork a partial page.
+            for _ in range(30):
+                branch = post(branches[0], 8)
+                cached = branch["usage"]["prompt_tokens_details"]["cached_tokens"]
+                if cached == 21 and branch["peak"] == 2:
+                    break
+                # Evict the short request's prefix before probing again.
+                post("Lily", 1)
+            else:
+                self.fail("No live partial-page prefix hit")
+            results = [branch, post(branches[1], 8), post(branches[2], 8)]
+            for result, count, text in zip(results, [21, 32, 16], expected):
+                self.assertEqual(result["peak"], 2)
+                self.assertEqual(result["usage"]["prompt_tokens_details"]["cached_tokens"], count)
+                self.assertEqual(result["choices"][0]["text"], json.loads(text))
+            self.assertEqual(long.result()["choices"][0]["text"], json.loads(cold))
 
     def test_http(self):
         with self.server():

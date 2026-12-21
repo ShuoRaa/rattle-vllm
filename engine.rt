@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
 use std::io::{self, Write};
+use std::rc::Rc;
 
 const D: usize = 64;
 const H: usize = 172;
@@ -96,7 +97,7 @@ impl Page {
 
 struct Cache {
     tokens: Vec<usize>,
-    pages: Vec<Page>,
+    pages: Vec<Rc<Page>>,
 }
 
 impl Cache {
@@ -111,8 +112,16 @@ impl Cache {
         self.tokens.truncate(keep);
         let count = (keep + PAGE - 1) / PAGE;
         while self.pages.len() > count {
-            free.push(self.pages.pop().unwrap());
+            if let Ok(page) = Rc::try_unwrap(self.pages.pop().unwrap()) {
+                free.push(page);
+            }
         }
+    }
+
+    fn fork_from(&mut self, source: &Cache, keep: usize, free: &mut Vec<Page>) {
+        self.rewind(0, free);
+        self.tokens = source.tokens[..keep].to_vec();
+        self.pages = source.pages[..(keep + PAGE - 1) / PAGE].to_vec();
     }
 
     fn attention(&mut self, layer: usize, pos: usize, w: &[f32], x: &[f32]) -> Vec<f32> {
@@ -124,7 +133,7 @@ impl Cache {
         let base = layer * PAGE * KV;
         let dest = base + (pos % PAGE) * KV;
         // Overwrite the current slot before reading it, even on recycled pages.
-        let page = &mut self.pages[pos / PAGE];
+        let page = Rc::get_mut(&mut self.pages[pos / PAGE]).unwrap();
         page.keys[dest..dest + KV].copy_from_slice(&k);
         page.values[dest..dest + KV].copy_from_slice(&v);
         let mut result = vec![0.0f32; D];
@@ -161,8 +170,15 @@ impl Cache {
         let pos = self.tokens.len();
         assert!(pos < CTX && token < V);
         if pos % PAGE == 0 {
-            let recycled = free.pop();
-            self.pages.push(recycled.unwrap_or_else(Page::new));
+            self.pages
+                .push(Rc::new(free.pop().unwrap_or_else(Page::new)));
+        } else if Rc::get_mut(&mut self.pages[pos / PAGE]).is_none() {
+            // A fork may diverge inside a page. Copy once before any layer writes.
+            let mut private = free.pop().unwrap_or_else(Page::new);
+            let shared = &self.pages[pos / PAGE];
+            private.keys.copy_from_slice(&shared.keys);
+            private.values.copy_from_slice(&shared.values);
+            self.pages[pos / PAGE] = Rc::new(private);
         }
     }
 
