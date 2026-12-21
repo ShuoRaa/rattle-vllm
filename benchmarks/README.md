@@ -103,3 +103,24 @@ curl -fsS http://127.0.0.1:18039/metrics
 The [timed run](endurance.json) completed 3,372 two-token requests in 1,803.47 seconds. Eight clients alternated buffered and streaming calls using eight country prompts. Every result matched that prompt's initial serial response for text, usage and finish reason. This checks consistency only. The separate [2,055-token sparse request](sparse-paged.json) overlapped setup and the first part of the timed workload. It returned “ Paris.” after 711.86 seconds and is excluded from the short latency distribution. Short request P50/P95/P99 were 4.08/6.35/7.98 seconds. No timed request failed.
 
 All 179 [samples](paged-telemetry.jsonl) reported 22,022 MiB used on each GPU. Worker RSS ranged from 19,264,168 to 19,557,244 KiB and server RSS from 85,524 to 307,028 KiB. These are process resident sizes including mapped files. After drain the scheduler reported zero active, pending, used and reserved pages and a lifetime peak of 132 pages. Two intentional admission failures from the earlier boundary test remained in the cumulative counter. The measurement covers one local half-hour run with a single long request. Multi-hour stability, diverse long prompts and distributed failures still need separate tests.
+
+### Batched prefill and expert gating
+
+Revision 19f8ed4 batches QKV, indexer and output projections for up to eight rows, keeps linear state updates in sequence order and submits all full-attention rows in one worker request. Each expert uses two worker calls instead of three. The gate and up projections share the input and the up kernel applies the gate before returning data. At the worker interface each expert row now transfers 2,048 input values and 512 output values for the paired projections instead of twice those amounts. The down projection still needs a separate round trip. Values on this interface are FP32.
+
+The following runs used the same dual RTX 5090 host with the 5/2 and 1,024/128 streaming workloads above. The intermediate build kept FP32 projection boundaries. The selected build rounds batched projection inputs and outputs to BF16 precision except the final logits.
+
+| Build | Concurrency 4 output tokens/s | 1K first token (s) | 1K total (s) |
+|---|---:|---:|---:|
+| [Paged](paged-short.json) [baseline](paged-1k.json) | 4.20 | 61.497 | 76.657 |
+| [Intermediate](fused-short.json) [FP32](fused-1k.json) | 8.63 | 37.769 | 46.909 |
+| [Selected](aligned-short.json) [BF16 boundaries](aligned-1k.json) | 7.20 | 51.225 | 64.013 |
+| [Official](official-short.json) [5a02ff785](official-1k.json) | 23.11 | 0.065 | 5.885 |
+
+Each short run completed all 24 requests. The selected build produced Paris with a period, Tokyo and Rome with commas and Berlin with a period on each repetition. Comparing counts of identical strings per prompt against the stored official sample gives 20 matches out of 24, up from 16. Upstream produced three different punctuation marks across the Tokyo and Rome responses and one underscore response for Berlin. The 128-token continuation matched the upstream text digest reported above. These probes guided precision selection and cannot establish general quality. Single-run timings include variation in cache state and system load.
+
+### One-hour release exercise
+
+The extracted 19f8ed4 release served eight clients with four slots for [3,607.51 seconds](mixed-hour.json). The [ten prompts](mixed.txt) include Chinese, English, code and reasoning tasks with up to eight generated tokens. The 3,758 timed requests had zero failures against their serial references. P50/P95/P99 were 7.03/13.08/16.24 seconds. A separate [2,055-token request](mixed-sparse.json) returned “ Paris.” in 467.24 seconds while the clients continued. This workload differs from the earlier two-token test.
+
+All 357 [samples](mixed-samples.jsonl) reported 22,022 MiB per GPU. Worker RSS rose from 27,483,628 KiB to a peak of 28,537,104 KiB and ended at 28,051,176 KiB. Server RSS peaked at 321,220 KiB and ended at 86,340 KiB. Active requests, pending requests, KV reservations and KV usage drained to zero. The lifetime peak was 134 pages. Both rejection events came from pre-load testing. The run covers a single host and one overlapping sparse request. See the [replay instructions](../docs/qwen4-operations.md).
