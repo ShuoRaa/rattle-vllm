@@ -1,206 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::TcpStream;
-use std::rc::Rc;
-
-const D: usize = 64;
-const H: usize = 172;
-const N: usize = 5;
-const KV: usize = 32;
-const V: usize = 512;
-const CTX: usize = 512;
-const HEAD: usize = 8;
-const ATTN: usize = V * D;
-const Q: usize = ATTN + N * D;
-const K: usize = Q + N * D * D;
-const VALUE: usize = K + N * KV * D;
-const OUT: usize = VALUE + N * KV * D;
-const FF: usize = OUT + N * D * D;
-const UP: usize = FF + N * D;
-const DOWN: usize = UP + N * D * H;
-const GATE: usize = DOWN + N * H * D;
-const FINAL: usize = GATE + N * H * D;
-
-fn word(bytes: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
-}
-
-fn weights() -> Vec<f32> {
-    let bytes = std::fs::read("stories260K.bin").unwrap();
-    assert_eq!(bytes.len(), 1056540);
-    let shape = [D, H, N, D / HEAD, KV / HEAD, V, CTX];
-    for i in 0..7 {
-        assert_eq!(word(&bytes, 4 * i) as usize, shape[i]);
-    }
-    let mut w = Vec::new();
-    for i in 0..FINAL + D {
-        w.push(f32::from_bits(word(&bytes, 28 + i * 4)));
-    }
-    w
-}
-
-fn dot(x: &[f32], y: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for i in 0..x.len() {
-        sum += x[i] * y[i];
-    }
-    sum
-}
-
-fn project(w: &[f32], at: usize, x: &[f32], rows: usize) -> Vec<f32> {
-    let mut y = Vec::new();
-    for r in 0..rows {
-        let start = at + r * x.len();
-        y.push(dot(x, &w[start..start + x.len()]));
-    }
-    y
-}
-
-fn norm(w: &[f32], at: usize, x: &[f32]) -> Vec<f32> {
-    let scale = 1.0f32 / (dot(x, x) / D as f32 + 0.00001).sqrt();
-    let mut y = Vec::new();
-    for i in 0..D {
-        y.push(x[i] * scale * w[at + i]);
-    }
-    y
-}
-
-fn rotate(row: &mut [f32], pos: usize) {
-    for pair in 0..row.len() / 2 {
-        let i = 2 * pair;
-        let angle = pos as f64 / 10000.0f64.powf((i % HEAD) as f64 / HEAD as f64);
-        let c = angle.cos() as f32;
-        let s = angle.sin() as f32;
-        let a = row[i];
-        let b = row[i + 1];
-        row[i] = c * a - s * b;
-        row[i + 1] = s * a + c * b;
-    }
-}
-
-const PAGE: usize = 16;
-
-// Each page owns all layers for a run of logical token positions.
-struct Page {
-    keys: Vec<f32>,
-    values: Vec<f32>,
-}
-
-impl Page {
-    fn new() -> Self {
-        Self {
-            keys: vec![0.0; PAGE * N * KV],
-            values: vec![0.0; PAGE * N * KV],
-        }
-    }
-}
-
-struct Cache {
-    tokens: Vec<usize>,
-    pages: Vec<Rc<Page>>,
-}
-
-impl Cache {
-    fn new() -> Self {
-        Self {
-            tokens: Vec::new(),
-            pages: Vec::new(),
-        }
-    }
-
-    fn rewind(&mut self, keep: usize, free: &mut Vec<Page>) {
-        self.tokens.truncate(keep);
-        let count = (keep + PAGE - 1) / PAGE;
-        while self.pages.len() > count {
-            if let Ok(page) = Rc::try_unwrap(self.pages.pop().unwrap()) {
-                free.push(page);
-            }
-        }
-    }
-
-    fn fork_from(&mut self, source: &Cache, keep: usize, free: &mut Vec<Page>) {
-        self.rewind(0, free);
-        self.tokens = source.tokens[..keep].to_vec();
-        self.pages = source.pages[..(keep + PAGE - 1) / PAGE].to_vec();
-    }
-
-    fn attention(&mut self, layer: usize, pos: usize, w: &[f32], x: &[f32]) -> Vec<f32> {
-        let mut q = project(w, Q + layer * D * D, x, D);
-        let mut k = project(w, K + layer * KV * D, x, KV);
-        let v = project(w, VALUE + layer * KV * D, x, KV);
-        rotate(&mut q, pos);
-        rotate(&mut k, pos);
-        let base = layer * PAGE * KV;
-        let dest = base + (pos % PAGE) * KV;
-        // Overwrite the current slot before reading it, even on recycled pages.
-        let page = Rc::get_mut(&mut self.pages[pos / PAGE]).unwrap();
-        page.keys[dest..dest + KV].copy_from_slice(&k);
-        page.values[dest..dest + KV].copy_from_slice(&v);
-        let mut result = vec![0.0f32; D];
-        for h in 0..D / HEAD {
-            let qi = h * HEAD;
-            let ki = base + h / (D / KV) * HEAD;
-            let mut scores = Vec::new();
-            let mut max = f32::NEG_INFINITY;
-            for t in 0..pos + 1 {
-                let j = ki + (t % PAGE) * KV;
-                let z = dot(&q[qi..qi + HEAD], &self.pages[t / PAGE].keys[j..j + HEAD])
-                    / (HEAD as f32).sqrt();
-                if z > max {
-                    max = z;
-                }
-                scores.push(z);
-            }
-            let mut sum = 0.0f32;
-            for t in 0..pos + 1 {
-                let p = ((scores[t] - max) as f64).exp() as f32;
-                sum += p;
-                for j in 0..HEAD {
-                    result[qi + j] += p * self.pages[t / PAGE].values[ki + (t % PAGE) * KV + j];
-                }
-            }
-            for j in 0..HEAD {
-                result[qi + j] /= sum;
-            }
-        }
-        project(w, OUT + layer * D * D, &result, D)
-    }
-
-    fn reserve(&mut self, token: usize, free: &mut Vec<Page>) {
-        let pos = self.tokens.len();
-        assert!(pos < CTX && token < V);
-        if pos % PAGE == 0 {
-            self.pages
-                .push(Rc::new(free.pop().unwrap_or_else(Page::new)));
-        } else if Rc::get_mut(&mut self.pages[pos / PAGE]).is_none() {
-            // A fork may diverge inside a page. Copy once before any layer writes.
-            let mut private = free.pop().unwrap_or_else(Page::new);
-            let shared = &self.pages[pos / PAGE];
-            private.keys.copy_from_slice(&shared.keys);
-            private.values.copy_from_slice(&shared.values);
-            self.pages[pos / PAGE] = Rc::new(private);
-        }
-    }
-
-    fn layer(&mut self, w: &[f32], l: usize, x: &mut [f32]) {
-        let pos = self.tokens.len();
-        let a = self.attention(l, pos, w, &norm(w, ATTN + l * D, x));
-        for i in 0..D {
-            x[i] += a[i];
-        }
-        let y = norm(w, FF + l * D, x);
-        let mut u = project(w, UP + l * D * H, &y, H);
-        let g = project(w, GATE + l * D * H, &y, H);
-        for i in 0..H {
-            u[i] = (u[i] / (1.0 + (-(u[i] as f64)).exp() as f32)) * g[i];
-        }
-        let f = project(w, DOWN + l * D * H, &u, D);
-        for i in 0..D {
-            x[i] += f[i];
-        }
-    }
-}
+mod cuda;
+mod scheduler;
+mod stories;
+use stories::{advance, weights, word, Cache, Page, CTX, V};
 
 mod api;
 mod tokenizer;
@@ -213,20 +18,6 @@ struct Completion {
     limit: usize,
     reused: usize,
     peak_batch: usize,
-}
-
-impl Cache {
-    fn common(&self, ids: &[usize]) -> usize {
-        // Keep at least one input token to reconstruct the next-token logits.
-        let mut reused = 0;
-        while reused + 1 < ids.len()
-            && reused < self.tokens.len()
-            && self.tokens[reused] == ids[reused]
-        {
-            reused += 1;
-        }
-        reused
-    }
 }
 
 struct Sequence {
@@ -272,77 +63,12 @@ impl Sequence {
     }
 }
 
-// Advance one position per sequence. Only rows that finish prefill need logits.
-fn advance(batch: &mut [Sequence], w: &[f32], free: &mut Vec<Page>) -> Vec<bool> {
-    let mut states = Vec::new();
-    let mut inputs = Vec::new();
-    let width = batch.len();
-    for seq in batch.iter_mut() {
-        seq.peak_batch = seq.peak_batch.max(width);
-        let pos = seq.cache.tokens.len();
-        let token = if pos < seq.ids.len() {
-            seq.ids[pos]
-        } else {
-            *seq.output.last().unwrap()
-        };
-        seq.cache.reserve(token, free);
-        inputs.push(token);
-        states.push(w[token * D..token * D + D].to_vec());
-    }
-    for l in 0..N {
-        for i in 0..batch.len() {
-            batch[i].cache.layer(w, l, &mut states[i]);
-        }
-    }
-    let mut done = Vec::new();
-    for i in 0..batch.len() {
-        let seq = &mut batch[i];
-        seq.cache.tokens.push(inputs[i]);
-        if seq.cache.tokens.len() < seq.ids.len() {
-            done.push(false);
-            continue;
-        }
-        let logits = project(w, 0, &norm(w, FINAL, &states[i]), V);
-        let mut best = 0;
-        for j in 1..V {
-            if logits[j] > logits[best] {
-                best = j;
-            }
-        }
-        done.push(accept(seq, best));
-    }
-    done
-}
-
 fn accept(seq: &mut Sequence, best: usize) -> bool {
     if best == 1 || best == 2 {
         return true;
     }
     seq.output.push(best);
     seq.output.len() == seq.limit
-}
-
-fn cuda_generate(seq: &mut Sequence, stream: &mut TcpStream) {
-    loop {
-        let pos = seq.cache.tokens.len();
-        let token = if pos < seq.ids.len() {
-            seq.ids[pos]
-        } else {
-            *seq.output.last().unwrap()
-        };
-        let mut request = [0u8; 8];
-        request[..4].copy_from_slice(&(pos as u32).to_le_bytes());
-        request[4..].copy_from_slice(&(token as u32).to_le_bytes());
-        stream.write_all(&request).unwrap();
-        let mut reply = [0u8; 4];
-        stream.read_exact(&mut reply).unwrap();
-        let best = u32::from_le_bytes(reply) as usize;
-        assert!(best < V);
-        seq.cache.tokens.push(token);
-        if pos + 1 >= seq.ids.len() && accept(seq, best) {
-            break;
-        }
-    }
 }
 
 fn main() {
@@ -375,7 +101,7 @@ fn main() {
         }
         let mut batch = vec![Sequence::new(cache, ids, n, 0, &mut free)];
         if let Some(stream) = &mut gpu {
-            cuda_generate(&mut batch[0], stream);
+            cuda::generate(&mut batch[0], stream);
         } else {
             while !advance(&mut batch, &w, &mut free)[0] {}
         }

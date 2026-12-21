@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A small HTTP/1.1 loopback adapter for trusted local experiments.
-use super::{advance, Cache, Completion, Sequence, Tokenizer};
+use super::scheduler::{schedule, Inbox};
+use super::Tokenizer;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
@@ -120,12 +121,6 @@ fn request(stream: &mut TcpStream) -> Option<(String, usize)> {
     parse(std::str::from_utf8(&data[end..end + n]).ok()?)
 }
 
-// Each socket worker can have one outstanding request, bounding the queue.
-struct Inbox {
-    pending: Vec<(usize, Vec<usize>, usize)>,
-    replies: Vec<Option<Completion>>,
-}
-
 fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: usize) {
     let mut serial = 0usize;
     for socket in listener.incoming() {
@@ -177,47 +172,6 @@ fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: us
             )
         };
         let _ = write!(stream,"HTTP/1.1 {status}\r\nX-Rattle-Peak-Batch: {peak}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-    }
-}
-
-fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
-    let mut idle = vec![Cache::new(), Cache::new()];
-    let mut free = Vec::new();
-    let mut batch: Vec<Sequence> = Vec::new();
-    loop {
-        while !idle.is_empty() {
-            let request = inbox.lock().unwrap().pending.pop();
-            let Some((lane, ids, limit)) = request else {
-                break;
-            };
-            let mut best = 0;
-            for i in 1..idle.len() {
-                if idle[i].common(&ids) > idle[best].common(&ids) {
-                    best = i;
-                }
-            }
-            let mut cache = idle.swap_remove(best);
-            for seq in &batch {
-                let keep = seq.cache.common(&ids);
-                if keep > cache.common(&ids) {
-                    cache.fork_from(&seq.cache, keep, &mut free);
-                }
-            }
-            batch.push(Sequence::new(cache, ids, limit, lane, &mut free));
-        }
-        if batch.is_empty() {
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        let done = advance(&mut batch, weights, &mut free);
-        for i in (0..batch.len()).rev() {
-            if done[i] {
-                let seq = batch.swap_remove(i);
-                let reply = seq.completion(tok);
-                idle.push(seq.cache);
-                inbox.lock().unwrap().replies[seq.lane] = Some(reply);
-            }
-        }
     }
 }
 

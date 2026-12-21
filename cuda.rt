@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{accept, Sequence, V};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+pub(super) fn generate(seq: &mut Sequence, stream: &mut TcpStream) {
+    loop {
+        let pos = seq.cache.tokens.len();
+        let token = if pos < seq.ids.len() {
+            seq.ids[pos]
+        } else {
+            *seq.output.last().unwrap()
+        };
+        let mut request = [0u8; 8];
+        request[..4].copy_from_slice(&(pos as u32).to_le_bytes());
+        request[4..].copy_from_slice(&(token as u32).to_le_bytes());
+        stream.write_all(&request).unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).unwrap();
+        let best = u32::from_le_bytes(reply) as usize;
+        assert!(best < V);
+        seq.cache.tokens.push(token);
+        if pos + 1 >= seq.ids.len() && accept(seq, best) {
+            break;
+        }
+    }
+}
