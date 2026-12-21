@@ -5,3 +5,7 @@ __pycache__/
 .DS_Store
 *.part
 /stories-cuda
+
+/qwen4/qwen
+/qwen4/matrix
+/qwen4/tensors.idx

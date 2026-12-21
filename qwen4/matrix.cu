@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// CUDA matrix-vector products and row reads for a trusted local tensor index.
+#include <arpa/inet.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+using namespace std;
+void require(bool ok) {
+  if (!ok)
+    throw runtime_error("invalid tensor or request");
+}
+void check(cudaError_t e) {
+  if (e != cudaSuccess)
+    throw runtime_error(cudaGetErrorString(e));
+}
+struct Tensor {
+  const char *p;
+  string type;
+  size_t rows, cols;
+};
+struct Mapping {
+  const char *p;
+  size_t bytes;
+};
+__global__ void mv(const char *w, const float *scale, const float *x,
+                   float *out, int cols) {
+  int r = blockIdx.x, t = threadIdx.x;
+  __shared__ float sums[256];
+  float v = 0;
+  for (int j = t; j < cols; j += 256) {
+    int i = r * cols + j;
+    float a = scale
+                  ? float(reinterpret_cast<const __nv_fp8_e4m3 *>(w)[i]) *
+                        scale[(r / 128) * (cols / 128) + j / 128]
+                  : __uint_as_float(
+                        unsigned(reinterpret_cast<const unsigned short *>(w)[i])
+                        << 16);
+    v += a * x[j];
+  }
+  sums[t] = v;
+  __syncthreads();
+  for (int step = 128; step; step /= 2) {
+    if (t < step)
+      sums[t] += sums[t + step];
+    __syncthreads();
+  }
+  if (!t)
+    out[r] = sums[0];
+}
+float bf(const char *p) {
+  unsigned u = unsigned(*reinterpret_cast<const unsigned short *>(p)) << 16;
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+int main(int argc, char **argv) {
+  require(argc == 3);
+  map<string, Mapping> files;
+  map<string, Tensor> tensors;
+  ifstream idx(argv[2]);
+  string name, file, type;
+  size_t off, r, c;
+  while (idx >> name >> file >> off >> type >> r >> c) {
+    require(file.find('/') == string::npos);
+    if (!files.count(file)) {
+      int f = open((string(argv[1]) + "/" + file).c_str(), O_RDONLY);
+      struct stat st;
+      require(f >= 0 && fstat(f, &st) == 0);
+      auto p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+      close(f);
+      require(p != MAP_FAILED);
+      files[file] = {static_cast<const char *>(p), size_t(st.st_size)};
+    }
+    auto m = files.at(file);
+    size_t elem = type == "BF16"      ? 2
+                  : type == "F8_E4M3" ? 1
+                  : type == "F32"     ? 4
+                                      : 8;
+    require(off < m.bytes && c && r && r < 2000000 && c <= 8192 &&
+            r * c * elem <= m.bytes - off);
+    tensors[name] = {m.p + off, type, r, c};
+  }
+  require(idx.eof() && tensors.count("lm_head.weight"));
+  char *dw;
+  float *dx, *dy, *ds;
+  check(cudaMalloc(&dw, 1024ull * 1024 * 1024));
+  check(cudaMalloc(&dx, 8192 * 4));
+  check(cudaMalloc(&dy, 248320 * 4));
+  check(cudaMalloc(&ds, 1024 * 1024));
+  int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(18038);
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  require(!bind(fd, (sockaddr *)&addr, sizeof(addr)) && !listen(fd, 1));
+  puts("ready");
+  fflush(stdout);
+  int client = accept(fd, nullptr, nullptr);
+  require(client >= 0);
+  for (;;) {
+    unsigned h[4];
+    auto n = recv(client, h, sizeof(h), MSG_WAITALL);
+    if (!n)
+      return 0;
+    require(n == sizeof(h) && h[0] && h[0] < 256 && h[1] <= 8192 && h[2] &&
+            h[2] <= 248320);
+    string key(h[0], ' ');
+    require(recv(client, key.data(), key.size(), MSG_WAITALL) == h[0]);
+    auto a = tensors.at(key);
+    vector<float> x(h[1]), y(h[2]);
+    if (!x.empty()) {
+      require(a.rows == y.size() && a.cols == x.size());
+      require(recv(client, x.data(), x.size() * 4, MSG_WAITALL) ==
+              ssize_t(x.size() * 4));
+      bool fp = a.type == "F8_E4M3";
+      size_t bytes = a.rows * a.cols * (fp ? 1 : 2);
+      require((fp || a.type == "BF16") && bytes <= 1024ull * 1024 * 1024);
+      if (fp) {
+        auto s = tensors.at(key + "_scale_inv");
+        require(s.type == "F32" && s.rows * 128 == a.rows &&
+                s.cols * 128 == a.cols && s.rows * s.cols <= 262144);
+        check(cudaMemcpy(ds, s.p, s.rows * s.cols * 4, cudaMemcpyHostToDevice));
+      }
+      check(cudaMemcpy(dw, a.p, bytes, cudaMemcpyHostToDevice));
+      check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+      mv<<<a.rows, 256>>>(dw, fp ? ds : nullptr, dx, dy, a.cols);
+      check(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+    } else {
+      size_t start = size_t(h[3]) * a.cols;
+      require(start + y.size() <= a.rows * a.cols);
+      if (a.type == "BF16") {
+        for (size_t i = 0; i < y.size(); ++i)
+          y[i] = bf(a.p + 2 * (start + i));
+      } else {
+        require(a.type == "F8_E4M3" && a.cols == 128 && y.size() == 128);
+        auto s = tensors.at(
+            "layers.1.ple.ple_embedding.ngram_embedding.weight_scale");
+        for (size_t i = 0; i < 128; ++i)
+          y[i] =
+              float(reinterpret_cast<const __nv_fp8_e4m3 *>(a.p)[start + i]) *
+              bf(s.p);
+      }
+    }
+    size_t left = y.size() * 4;
+    auto p = reinterpret_cast<char *>(y.data());
+    while (left) {
+      auto sent = send(client, p, left, MSG_NOSIGNAL);
+      require(sent > 0);
+      p += sent;
+      left -= sent;
+    }
+  }
+}

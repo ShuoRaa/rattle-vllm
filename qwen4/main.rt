@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use std::io::{Read, Write};
+use std::net::TcpStream;
+const D: usize = 2048;
+const HC: usize = 8192;
+const EOS: usize = 248044;
+struct Model {
+    io: TcpStream,
+}
+fn exp(x: f32) -> f32 {
+    (x as f64).exp() as f32
+}
+fn sig(x: f32) -> f32 {
+    1.0 / (1.0 + exp(-x))
+}
+fn silu(x: f32) -> f32 {
+    x * sig(x)
+}
+fn dot(x: &[f32], y: &[f32]) -> f32 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        s += x[i] * y[i];
+    }
+    s
+}
+fn normalize(x: &mut [f32], w: &[f32], size: usize, unit: bool) {
+    for group in 0..x.len() / size {
+        let a = group * size;
+        let z = &mut x[a..a + size];
+        let r = 1.0 / (dot(z, z) / size as f32 + 0.000001).sqrt();
+        for i in 0..size {
+            z[i] *= r * (w[(a + i) % w.len()] + if unit { 1.0 } else { 0.0 });
+        }
+    }
+}
+impl Model {
+    fn call(&mut self, key: &str, x: &[f32], n: usize, row: usize) -> Vec<f32> {
+        let mut data = Vec::new();
+        for i in [key.len(), x.len(), n, row] {
+            data.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        data.extend_from_slice(key.as_bytes());
+        for v in x {
+            data.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        self.io.write_all(&data).unwrap();
+        let mut buf = vec![0u8; n * 4];
+        self.io.read_exact(&mut buf).unwrap();
+        let mut y = Vec::new();
+        for i in 0..n {
+            let j = i * 4;
+            y.push(f32::from_bits(u32::from_le_bytes([
+                buf[j],
+                buf[j + 1],
+                buf[j + 2],
+                buf[j + 3],
+            ])));
+        }
+        y
+    }
+    fn mv(&mut self, k: &str, x: &[f32], n: usize) -> Vec<f32> {
+        self.call(&format!("{k}.weight"), x, n, 0)
+    }
+    fn get(&mut self, k: &str, n: usize) -> Vec<f32> {
+        self.call(k, &[], n, 0)
+    }
+    fn mix(&mut self, p: &str, h: &[f32], last: bool) -> (Vec<f32>, Vec<f32>) {
+        let mut z = h.to_vec();
+        normalize(
+            &mut z,
+            &self.get(&format!("{p}.hc_norm.weight"), HC),
+            D,
+            true,
+        );
+        let mut a = self.mv(&format!("{p}.input_mix_weight_down"), &z, 256);
+        for v in &mut a {
+            *v = silu(*v / 4.0);
+        }
+        let b = self.mv(&format!("{p}.input_mix_weight_up"), &a, HC);
+        let mut x = vec![0.0; D];
+        for i in 0..HC {
+            x[i % D] += z[i] * sig(b[i]) / 4.0;
+        }
+        if last {
+            return (x, Vec::new());
+        }
+        let mut g = self.mv(&format!("{p}.block_inject_weight"), &z, 4);
+        for v in &mut g {
+            *v = 2.0 * sig(*v / 4.0);
+        }
+        (x, g)
+    }
+    fn expert(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
+        let mut a = self.mv(&format!("{p}.gate_proj"), x, 512);
+        let b = self.mv(&format!("{p}.up_proj"), x, 512);
+        for j in 0..512 {
+            a[j] = silu(a[j]) * b[j];
+        }
+        self.mv(&format!("{p}.down_proj"), &a, D)
+    }
+    fn moe(&mut self, p: &str, x: &[f32]) -> Vec<f32> {
+        let mut scores = self.mv(&format!("{p}.gate"), x, 256);
+        let mut y = self.expert(&format!("{p}.shared_expert"), x);
+        let g = sig(self.mv(&format!("{p}.shared_expert_gate"), x, 1)[0]);
+        for v in &mut y {
+            *v *= g;
+        }
+        let mut top = Vec::new();
+        let mut sum = 0.0;
+        let mut max = 0.0;
+        for j in 0..8 {
+            let i = argmax(&scores);
+            if j == 0 {
+                max = scores[i];
+            }
+            let w = exp(scores[i] - max);
+            sum += w;
+            top.push((i, w));
+            scores[i] = f32::NEG_INFINITY;
+        }
+        for (i, w) in top {
+            let a = self.expert(&format!("{p}.experts.{i}"), x);
+            for j in 0..D {
+                y[j] += a[j] * w / sum;
+            }
+        }
+        y
+    }
+}
+fn argmax(x: &[f32]) -> usize {
+    let mut best = 0;
+    for i in 1..x.len() {
+        if x[i] > x[best] {
+            best = i;
+        }
+    }
+    best
+}
+struct State {
+    conv: Vec<Vec<f32>>,
+    mem: Vec<f32>,
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+}
+fn conv(history: &mut Vec<Vec<f32>>, x: Vec<f32>, w: &[f32], d: usize) -> Vec<f32> {
+    let mut y = vec![0.0; x.len()];
+    history.push(x);
+    if history.len() > 3 * d + 1 {
+        history.remove(0);
+    }
+    for j in 0..4 {
+        if j * d < history.len() {
+            let row = &history[history.len() - 1 - j * d];
+            for i in 0..y.len() {
+                y[i] += row[i] * w[4 * i + 3 - j];
+            }
+        }
+    }
+    for v in &mut y {
+        *v = silu(*v);
+    }
+    y
+}
+impl Model {
+    fn linear(&mut self, p: &str, x: &[f32], s: &mut State) -> Vec<f32> {
+        let qkv = self.mv(&format!("{p}.in_proj_qkv"), x, 8192);
+        let mut t = conv(
+            &mut s.conv,
+            qkv,
+            &self.get(&format!("{p}.conv1d.weight"), 32768),
+            1,
+        );
+        let z = self.mv(&format!("{p}.in_proj_z"), x, 4096);
+        let a = self.mv(&format!("{p}.in_proj_a"), x, 32);
+        let b = self.mv(&format!("{p}.in_proj_b"), x, 32);
+        let dt = self.get(&format!("{p}.dt_bias"), 32);
+        let log = self.get(&format!("{p}.A_log"), 32);
+        if s.mem.is_empty() {
+            s.mem = vec![0.0; 32 * 128 * 128];
+        }
+        let mut y = vec![0.0; 4096];
+        for j in 0..32 {
+            let v = &mut t[j * 128..j * 128 + 128];
+            let r = 1.0 / (dot(v, v) + 0.000001).sqrt();
+            for e in v {
+                *e *= r;
+            }
+        }
+        for h in 0..32 {
+            let decay = exp(-exp(log[h]) * ((1.0 + exp(a[h] + dt[h])) as f64).ln() as f32);
+            let offset = h / 2 * 128;
+            let q = &t[offset..offset + 128];
+            let k = &t[2048 + offset..2048 + offset + 128];
+            for j in 0..128 {
+                let col = h * 128 + j;
+                let m = &mut s.mem[col * 128..col * 128 + 128];
+                let delta = (t[4096 + col] - decay * dot(k, m)) * sig(b[h]);
+                for i in 0..128 {
+                    m[i] = decay * m[i] + k[i] * delta;
+                }
+                y[col] = dot(q, m) / 128.0f32.sqrt();
+            }
+        }
+        normalize(
+            &mut y,
+            &self.get(&format!("{p}.norm.weight"), 128),
+            128,
+            false,
+        );
+        for i in 0..4096 {
+            y[i] *= sig(z[i]);
+        }
+        self.mv(&format!("{p}.out_proj"), &y, D)
+    }
+}
+fn rotate(x: &mut [f32], pos: usize) {
+    for j in 0..32 {
+        let angle = pos as f64 / 10000000.0f64.powf(j as f64 / 32.0);
+        let (c, s) = (angle.cos() as f32, angle.sin() as f32);
+        let (a, b) = (x[j], x[j + 32]);
+        x[j] = c * a - s * b;
+        x[j + 32] = s * a + c * b;
+    }
+}
+impl Model {
+    fn full(&mut self, p: &str, x: &[f32], s: &mut State) -> Vec<f32> {
+        let pos = s.keys.len();
+        let mut q = self.mv(&format!("{p}.q_proj"), x, 8192);
+        let mut k = self.mv(&format!("{p}.k_proj"), x, 512);
+        let v = self.mv(&format!("{p}.v_proj"), x, 512);
+        let qw = self.get(&format!("{p}.q_norm.weight"), 256);
+        normalize(
+            &mut k,
+            &self.get(&format!("{p}.k_norm.weight"), 256),
+            256,
+            true,
+        );
+        for h in 0..2 {
+            rotate(&mut k[h * 256..h * 256 + 256], pos);
+        }
+        s.keys.push(k);
+        s.values.push(v);
+        let mut y = vec![0.0; 4096];
+        for h in 0..16 {
+            let at = h * 512;
+            let key = h / 8 * 256;
+            let query = &mut q[at..at + 256];
+            normalize(query, &qw, 256, true);
+            rotate(query, pos);
+            let mut scores = Vec::new();
+            for row in &s.keys {
+                scores.push(dot(query, &row[key..key + 256]) / 16.0);
+            }
+            let max = scores[argmax(&scores)];
+            let mut sum = 0.0;
+            for j in 0..scores.len() {
+                let a = exp(scores[j] - max);
+                sum += a;
+                for i in 0..256 {
+                    y[h * 256 + i] += a * s.values[j][key + i];
+                }
+            }
+            for i in 0..256 {
+                y[h * 256 + i] *= sig(q[at + 256 + i]) / sum;
+            }
+        }
+        self.mv(&format!("{p}.o_proj"), &y, D)
+    }
+    fn ple(&mut self, h: &mut [f32], ids: &[usize], history: &mut Vec<Vec<f32>>) {
+        let sizes = [
+            10000019usize,
+            10000079,
+            10000103,
+            10000121,
+            10000139,
+            10000141,
+            10000169,
+            10000189,
+            10000223,
+            10000229,
+            10000247,
+            10000253,
+            10000261,
+            10000271,
+            10000303,
+            10000339,
+        ];
+        let n = ids.len();
+        let prev = if n > 1 { ids[n - 2] } else { EOS };
+        let older = if n > 2 && prev != EOS {
+            ids[n - 3]
+        } else {
+            EOS
+        };
+        let mut hash = (ids[n - 1] * 23703573157769) ^ (prev * 20109073645365);
+        let mut embedding = Vec::new();
+        let mut offset = 0;
+        for i in 0..16 {
+            if i == 8 {
+                hash ^= older * 8052911324071;
+            }
+            let row = offset + hash % sizes[i];
+            offset += sizes[i];
+            let shard = row / 1250028;
+            let part = self.call(
+                &format!("layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"),
+                &[],
+                128,
+                row % 1250028,
+            );
+            embedding.extend_from_slice(&part);
+        }
+        let mut k = self.mv("layers.1.ple.key_proj", &embedding, HC);
+        let v = self.mv("layers.1.ple.value_proj", &embedding, D);
+        let mut q = h.to_vec();
+        normalize(
+            &mut k,
+            &self.get("layers.1.ple.norm_key.weight", HC),
+            D,
+            true,
+        );
+        normalize(
+            &mut q,
+            &self.get("layers.1.ple.norm_query.weight", HC),
+            D,
+            true,
+        );
+        let mut gated = Vec::new();
+        for j in 0..4 {
+            let a = j * D;
+            let g = dot(&k[a..a + D], &q[a..a + D]) / (D as f32).sqrt();
+            let w = sig(g.signum() * g.abs().max(0.000001).sqrt());
+            for i in 0..D {
+                gated.push(v[i] * w);
+            }
+        }
+        for i in 0..HC {
+            h[i] += gated[i];
+        }
+        normalize(
+            &mut gated,
+            &self.get("layers.1.ple.norm_conv.weight", HC),
+            D,
+            true,
+        );
+        let z = conv(
+            history,
+            gated,
+            &self.get("layers.1.ple.conv1d.weight", HC * 4),
+            3,
+        );
+        for i in 0..HC {
+            h[i] += z[i];
+        }
+    }
+    fn step(
+        &mut self,
+        ids: &[usize],
+        states: &mut [State],
+        history: &mut Vec<Vec<f32>>,
+        predict: bool,
+    ) -> usize {
+        let e = self.call("embed_tokens.weight", &[], D, *ids.last().unwrap());
+        let mut h = Vec::new();
+        for _ in 0..4 {
+            h.extend_from_slice(&e);
+        }
+        for l in 0..40 {
+            if l == 1 {
+                self.ple(&mut h, ids, history);
+            }
+            let (x, g) = self.mix(&format!("layers.{l}.attn_hyper_connection"), &h, false);
+            let y = if l % 4 == 3 {
+                self.full(&format!("layers.{l}.self_attn"), &x, &mut states[l])
+            } else {
+                self.linear(&format!("layers.{l}.linear_attn"), &x, &mut states[l])
+            };
+            for i in 0..HC {
+                h[i] += g[i / D] * y[i % D];
+            }
+            let (x, g) = self.mix(&format!("layers.{l}.mlp_hyper_connection"), &h, false);
+            let y = self.moe(&format!("layers.{l}.mlp"), &x);
+            for i in 0..HC {
+                h[i] += g[i / D] * y[i % D];
+            }
+        }
+        if !predict {
+            return 0;
+        }
+        let (x, _) = self.mix("hyper_connection_mixer", &h, true);
+        let logits = self.mv("lm_head", &x, 248320);
+        let best = argmax(&logits);
+        assert!(logits[best].is_finite());
+        best
+    }
+}
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let count = args.next().unwrap().parse::<usize>().unwrap();
+    let mut ids = Vec::new();
+    for arg in args {
+        let id = arg.parse::<usize>().unwrap();
+        assert!(id < 248320);
+        ids.push(id);
+    }
+    assert!(!ids.is_empty() && count > 0 && count <= 128 && ids.len() + count - 1 <= 128);
+    let mut m = Model {
+        io: TcpStream::connect("127.0.0.1:18038").unwrap(),
+    };
+    let mut history = Vec::new();
+    let mut states = Vec::new();
+    for _ in 0..40 {
+        states.push(State {
+            conv: Vec::new(),
+            mem: Vec::new(),
+            keys: Vec::new(),
+            values: Vec::new(),
+        });
+    }
+    let prompt = ids.len();
+    for n in 1..prompt + count {
+        let token = m.step(&ids[..n], &mut states, &mut history, n >= prompt);
+        if n >= prompt {
+            println!("{token}");
+            std::io::stdout().flush().unwrap();
+            if token == EOS || token == 248046 {
+                break;
+            }
+            ids.push(token);
+        }
+    }
+}
