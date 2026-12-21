@@ -1,6 +1,6 @@
 # rattle-vllm
 
-A small, independent CPU inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
+A small, independent inference engine written in [Rattle](https://github.com/anthropics/rattle). It runs the pretrained **Stories260K** model from raw weights through text generation. The engine and HTTP server use the Rattle standard library. They run without Python, PyTorch or vLLM. This project is unaffiliated with vLLM and Anthropic.
 
 ## Run locally
 
@@ -20,6 +20,19 @@ Each line contains a generation limit and an optional prompt. The result contain
 1 32 0 "Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One"
 5 10 4 ", there was a little girl named Lily"
 ```
+
+## Optional CUDA CLI
+
+The single-sequence CLI can run the complete Stories260K forward pass in a CUDA C++ helper. Rattle handles tokenization, prefix matching and generation. The helper holds a contiguous GPU cache and accepts one local client on port 18036. Use a trusted host and the same checkpoint in both processes. HTTP batching remains CPU-only.
+
+Tested on an RTX 5090 with CUDA 13. Build and compare against CPU output with:
+
+```sh
+nvcc -arch=sm_120 -O3 --fmad=false stories.cu -o stories-cuda
+python3 test_cuda.py
+```
+
+For interactive use, start `./stories-cuda` in one terminal and `./engine --cuda` in another. The helper exits when the CLI disconnects. This reference kernel uses one block per token and makes a loopback round trip per token.
 
 ## Local HTTP demo
 
@@ -43,6 +56,6 @@ The loopback server implements a narrow subset of the OpenAI completions format.
 
 ## Limits and provenance
 
-This is an experimental CPU implementation for one checkpoint. It does not yet implement GPU kernels, Qwen4 or full vLLM compatibility. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
+This is an experimental implementation for one checkpoint. It does not yet implement Qwen4 or full vLLM compatibility. The compiler uses Rattle's Rust dialect with `--unproved`. No formal verification is claimed. Use only trusted local inputs and weights.
 
 The [TinyLlamas model and tokenizer](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) are downloaded separately and checked against [pinned checksums](weights.sha256). The checkpoint format and expected greedy output follow [llama2.c](https://github.com/karpathy/llama2.c). No model weights are included. Project source is licensed under [Apache-2.0](LICENSE).

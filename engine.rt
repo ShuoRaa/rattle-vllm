@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
 use std::rc::Rc;
 
 const D: usize = 64;
@@ -293,11 +294,12 @@ fn advance(batch: &mut [Sequence], w: &[f32], free: &mut Vec<Page>) -> Vec<bool>
             batch[i].cache.layer(w, l, &mut states[i]);
         }
     }
-    let mut done = vec![false; batch.len()];
+    let mut done = Vec::new();
     for i in 0..batch.len() {
         let seq = &mut batch[i];
         seq.cache.tokens.push(inputs[i]);
         if seq.cache.tokens.len() < seq.ids.len() {
+            done.push(false);
             continue;
         }
         let logits = project(w, 0, &norm(w, FINAL, &states[i]), V);
@@ -307,14 +309,40 @@ fn advance(batch: &mut [Sequence], w: &[f32], free: &mut Vec<Page>) -> Vec<bool>
                 best = j;
             }
         }
-        if best == 1 || best == 2 {
-            done[i] = true;
-        } else {
-            seq.output.push(best);
-            done[i] = seq.output.len() == seq.limit;
-        }
+        done.push(accept(seq, best));
     }
     done
+}
+
+fn accept(seq: &mut Sequence, best: usize) -> bool {
+    if best == 1 || best == 2 {
+        return true;
+    }
+    seq.output.push(best);
+    seq.output.len() == seq.limit
+}
+
+fn cuda_generate(seq: &mut Sequence, stream: &mut TcpStream) {
+    loop {
+        let pos = seq.cache.tokens.len();
+        let token = if pos < seq.ids.len() {
+            seq.ids[pos]
+        } else {
+            *seq.output.last().unwrap()
+        };
+        let mut request = [0u8; 8];
+        request[..4].copy_from_slice(&(pos as u32).to_le_bytes());
+        request[4..].copy_from_slice(&(token as u32).to_le_bytes());
+        stream.write_all(&request).unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).unwrap();
+        let best = u32::from_le_bytes(reply) as usize;
+        assert!(best < V);
+        seq.cache.tokens.push(token);
+        if pos + 1 >= seq.ids.len() && accept(seq, best) {
+            break;
+        }
+    }
 }
 
 fn main() {
@@ -323,6 +351,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
         return api::serve(w, tok);
     }
+    let mut gpu = if std::env::args().nth(1).as_deref() == Some("--cuda") {
+        Some(TcpStream::connect("127.0.0.1:18036").unwrap())
+    } else {
+        None
+    };
     let mut free = Vec::new();
     let mut cache = Cache::new();
     for line in io::stdin().lines() {
@@ -341,7 +374,11 @@ fn main() {
             continue;
         }
         let mut batch = vec![Sequence::new(cache, ids, n, 0, &mut free)];
-        while !advance(&mut batch, &w, &mut free)[0] {}
+        if let Some(stream) = &mut gpu {
+            cuda_generate(&mut batch[0], stream);
+        } else {
+            while !advance(&mut batch, &w, &mut free)[0] {}
+        }
         let seq = batch.pop().unwrap();
         let c = seq.completion(&tok);
         cache = seq.cache;
