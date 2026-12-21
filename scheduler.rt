@@ -4,17 +4,32 @@ use std::sync::Mutex;
 use std::time::Duration;
 // Each socket worker can have one outstanding request, bounding the queue.
 pub(super) struct Inbox {
+    pub(super) active: usize,
+    pub(super) completed: usize,
+    pub(super) generated: usize,
+    pub(super) reused: usize,
     pub(super) pending: Vec<(usize, Vec<usize>, usize)>,
     pub(super) replies: Vec<Option<Completion>>,
 }
 
 pub(super) fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
-    let mut idle = vec![Cache::new(), Cache::new()];
+    let mut idle = Vec::new();
+    for _ in 0..inbox.lock().unwrap().replies.len() {
+        idle.push(Cache::new());
+    }
     let mut free = Vec::new();
     let mut batch: Vec<Sequence> = Vec::new();
     loop {
         while !idle.is_empty() {
-            let request = inbox.lock().unwrap().pending.pop();
+            let request = {
+                let mut q = inbox.lock().unwrap();
+                if q.pending.is_empty() {
+                    None
+                } else {
+                    q.active += 1;
+                    Some(q.pending.remove(0))
+                }
+            };
             let Some((lane, ids, limit)) = request else {
                 break;
             };
@@ -43,7 +58,12 @@ pub(super) fn schedule(weights: &[f32], tok: &Tokenizer, inbox: &Mutex<Inbox>) {
                 let seq = batch.swap_remove(i);
                 let reply = seq.completion(tok);
                 idle.push(seq.cache);
-                inbox.lock().unwrap().replies[seq.lane] = Some(reply);
+                let mut q = inbox.lock().unwrap();
+                q.active -= 1;
+                q.completed += 1;
+                q.generated += reply.generated;
+                q.reused += reply.reused;
+                q.replies[seq.lane] = Some(reply);
             }
         }
     }

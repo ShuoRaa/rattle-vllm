@@ -80,7 +80,13 @@ fn parse(body: &str) -> Option<(String, usize)> {
     }
 }
 
-fn request(stream: &mut TcpStream) -> Option<(String, usize)> {
+enum Request {
+    Health,
+    Metrics,
+    Generate(String, usize),
+}
+
+fn request(stream: &mut TcpStream) -> Option<Request> {
     let mut data = [0u8; 8192];
     let mut used = 0;
     let end = loop {
@@ -94,8 +100,11 @@ fn request(stream: &mut TcpStream) -> Option<(String, usize)> {
         }
     };
     let mut lines = std::str::from_utf8(&data[..end]).ok()?.lines();
-    if lines.next()? != "POST /v1/completions HTTP/1.1" {
-        return None;
+    match lines.next()? {
+        "GET /health HTTP/1.1" => return Some(Request::Health),
+        "GET /metrics HTTP/1.1" => return Some(Request::Metrics),
+        "POST /v1/completions HTTP/1.1" => (),
+        _ => return None,
     }
     let mut size = None;
     for line in lines {
@@ -118,7 +127,8 @@ fn request(stream: &mut TcpStream) -> Option<(String, usize)> {
         return None;
     }
     stream.read_exact(&mut data[used..end + n]).ok()?;
-    parse(std::str::from_utf8(&data[end..end + n]).ok()?)
+    let (prompt, limit) = parse(std::str::from_utf8(&data[end..end + n]).ok()?)?;
+    Some(Request::Generate(prompt, limit))
 }
 
 fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: usize) {
@@ -131,7 +141,26 @@ fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: us
         if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
             continue;
         }
-        let reply = request(&mut stream).and_then(|(prompt, limit)| {
+        let job = match request(&mut stream) {
+            Some(Request::Health) => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                continue;
+            }
+            Some(Request::Metrics) => {
+                let body = {
+                    let q = inbox.lock().unwrap();
+                    format!("rattle_capacity {}\nrattle_active {}\nrattle_pending {}\nrattle_completed_total {}\nrattle_generated_tokens_total {}\nrattle_cached_tokens_total {}\n",
+                        q.replies.len(),q.active,q.pending.len(),q.completed,q.generated,q.reused)
+                };
+                let _ = write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                continue;
+            }
+            Some(Request::Generate(prompt, limit)) => Some((prompt, limit)),
+            None => None,
+        };
+        let reply = job.and_then(|(prompt, limit)| {
             if prompt.len() > 1024 || limit == 0 || limit > super::CTX {
                 return None;
             }
@@ -176,15 +205,38 @@ fn worker(listener: TcpListener, tok: &Tokenizer, inbox: &Mutex<Inbox>, lane: us
 }
 
 pub fn serve(weights: Vec<f32>, tok: Tokenizer) {
-    let listener = TcpListener::bind("127.0.0.1:8036").unwrap();
-    let other = listener.try_clone().unwrap();
+    let mut args = std::env::args().skip(2);
+    let mut slots = 2usize;
+    let mut port = 8036u16;
+    while let Some(flag) = args.next() {
+        let value = args.next().expect("expected a numeric option value");
+        match flag.as_str() {
+            "--slots" => slots = value.parse().expect("invalid slot count"),
+            "--port" => port = value.parse().expect("invalid port"),
+            _ => panic!("unknown server option"),
+        }
+    }
+    assert!(slots > 0 && slots <= 32 && port > 0);
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
+    let mut replies = Vec::new();
+    for _ in 0..slots {
+        replies.push(None);
+    }
     let inbox = Mutex::new(Inbox {
+        active: 0,
+        completed: 0,
+        generated: 0,
+        reused: 0,
         pending: Vec::new(),
-        replies: vec![None, None],
+        replies,
     });
+    let shared = &inbox;
+    let tokenizer = &tok;
     std::thread::scope(|scope| {
-        scope.spawn(|| worker(other, &tok, &inbox, 1));
-        scope.spawn(|| worker(listener, &tok, &inbox, 0));
+        for lane in 0..slots {
+            let socket = listener.try_clone().unwrap();
+            scope.spawn(move || worker(socket, tokenizer, shared, lane));
+        }
         schedule(&weights, &tok, &inbox);
     });
 }

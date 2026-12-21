@@ -65,23 +65,43 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(cli("0", "513", "512 Once", "2 "+"x"*1025), ["error"]*4)
 
     @contextmanager
-    def server(self):
+    def server(self, slots=2, port=8036):
         with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1",8036)) == 0:
-                self.fail("Port 8036 is already in use")
-        proc = subprocess.Popen(["./engine", "--serve"])
+            if probe.connect_ex(("127.0.0.1",port)) == 0:
+                self.fail(f"Port {port} is already in use")
+        proc = subprocess.Popen(["./engine", "--serve", "--slots", str(slots), "--port", str(port)])
         try:
             for _ in range(100):
                 if proc.poll() is not None:
                     self.fail("Engine stopped during startup")
                 with socket.socket() as probe:
-                    if probe.connect_ex(("127.0.0.1",8036)) == 0:
+                    if probe.connect_ex(("127.0.0.1",port)) == 0:
                         break
                 time.sleep(.02)
             yield
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_service(self):
+        with self.server(4, 18037):
+            base = "http://127.0.0.1:18037"
+            with urlopen(base + "/health", timeout=5) as response:
+                self.assertEqual(response.read(), b"ok")
+            def generate(i):
+                payload = json.dumps({"prompt": "x"*80 + str(i), "max_tokens": 5}).encode()
+                with urlopen(base + "/v1/completions", payload, timeout=15) as response:
+                    return json.load(response)["usage"]["completion_tokens"]
+            with ThreadPoolExecutor(8) as pool:
+                generated = sum(pool.map(generate, range(16)))
+            with urlopen(base + "/metrics", timeout=5) as response:
+                stats = dict(line.split() for line in response.read().decode().splitlines())
+            self.assertEqual(stats["rattle_capacity"], "4")
+            self.assertEqual(stats["rattle_active"], "0")
+            self.assertEqual(stats["rattle_pending"], "0")
+            self.assertEqual(stats["rattle_completed_total"], "16")
+            self.assertEqual(int(stats["rattle_generated_tokens_total"]), generated)
+            self.assertGreater(int(stats["rattle_cached_tokens_total"]), 0)
 
     def test_continuous_batch(self):
         with self.server(), ThreadPoolExecutor(1) as pool:
